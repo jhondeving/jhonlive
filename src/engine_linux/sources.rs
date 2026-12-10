@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
@@ -66,7 +66,7 @@ enum SourceKey {
 }
 
 impl SourceKey {
-    fn from_source(source: &Source, now_secs: u64) -> Option<Self> {
+    fn from_source(source: &Source, now_ms: u64) -> Option<Self> {
         match &source.kind {
             SourceKind::Display { .. } => Some(Self::Display),
             SourceKind::Window { .. } => Some(Self::Window),
@@ -80,7 +80,7 @@ impl SourceKey {
                 Some(Self::Text { text: text.clone(), size_x10: (*size * 10.0).round() as u32, rgb: *rgb })
             }
             SourceKind::Countdown(c) => Some(Self::Countdown {
-                text: c.display_text(now_secs),
+                text: c.display_text(now_ms),
                 size_x10: (c.style.size * 10.0).round() as u32,
                 rgb: c.style.rgb,
             }),
@@ -141,12 +141,12 @@ impl SourceManager {
     ///   mientras sigan existiendo en la configuración.
     /// - Detiene únicamente las fuentes eliminadas o cuya entrada cambió.
     pub fn sync(&mut self, scenes: &[Scene], active_scene: &Scene, vertical_active: bool) {
-        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let now_ms = crate::config::now_ms();
 
         let mut all_existing: HashMap<u64, SourceKey> = HashMap::new();
         for scene in scenes {
             for source in &scene.sources {
-                if let Some(key) = SourceKey::from_source(source, now_secs) {
+                if let Some(key) = SourceKey::from_source(source, now_ms) {
                     all_existing.insert(source.id, key);
                 }
             }
@@ -159,7 +159,7 @@ impl SourceManager {
             if !visible {
                 continue;
             }
-            if let Some(key) = SourceKey::from_source(source, now_secs) {
+            if let Some(key) = SourceKey::from_source(source, now_ms) {
                 active_visible.insert(source.id, key);
             }
         }
@@ -786,4 +786,23 @@ fn run_video_file(path: &str, looping: bool, muted: bool, slot: &Arc<SourceSlot>
     }
     let _ = pipeline.set_state(gst::State::Null);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Countdown;
+
+    #[test]
+    fn countdown_uses_milliseconds_not_seconds() {
+        let now = crate::config::now_ms();
+        let mut countdown = Countdown::default();
+        countdown.duration_secs = 300;
+        countdown.start(now);
+        let source = Source::new("Contador", SourceKind::Countdown(countdown), (1920, 1080));
+        let Some(SourceKey::Countdown { text, .. }) = SourceKey::from_source(&source, now + 1000) else {
+            panic!("se esperaba SourceKey::Countdown");
+        };
+        assert_eq!(text, "04:59");
+    }
 }
