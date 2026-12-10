@@ -129,6 +129,7 @@ impl Platform {
 
     /// Frecuencia del audio (Hz) que espera la plataforma. Instagram documenta
     /// 44,1 kHz; a 48 kHz la voz puede sonar más grave y lenta.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn audio_rate(self) -> u32 {
         match self {
             Platform::Instagram => 44_100,
@@ -251,6 +252,7 @@ pub enum EncoderKind {
 }
 
 impl EncoderKind {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub const ALL: [EncoderKind; 3] =
         [EncoderKind::H264Hardware, EncoderKind::H264Software, EncoderKind::HevcHardware];
 
@@ -329,6 +331,7 @@ impl RecordQuality {
     /// Calidad constante de VideoToolbox (`kVTCompressionPropertyKey_Quality`, 0..1)
     /// para grabación local: mantiene QP bajo desde el primer fotograma clave.
     /// `None` cuando reutiliza el codificador de emisión.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn vt_quality(self) -> Option<f32> {
         match self {
             RecordQuality::SameAsStream => None,
@@ -339,6 +342,7 @@ impl RecordQuality {
 
     /// Bitrate objetivo de respaldo (y para metadatos FLV/MP4) escalado según resolución y fps.
     /// `None` cuando reutiliza el codificador de emisión.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn bitrate_kbps(self, width: u32, height: u32, fps: u32) -> Option<u32> {
         let base = match self {
             RecordQuality::SameAsStream => return None,
@@ -371,6 +375,7 @@ impl RecordCodec {
         }
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn encoder_kind(self) -> EncoderKind {
         match self {
             RecordCodec::Hevc => EncoderKind::HevcHardware,
@@ -1648,6 +1653,7 @@ impl Scene {
     }
 
     /// La escena tal como se ve en `canvas` (ver [`Source::view`]).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn for_canvas(&self, canvas: Canvas) -> Scene {
         match canvas {
             Canvas::Main => self.clone(),
@@ -2126,6 +2132,7 @@ impl Config {
     }
 
     /// Alguna escena tiene fuentes que sólo salen en Twitch.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn has_twitch_only_sources(&self) -> bool {
         self.scenes.iter().flat_map(|s| &s.sources).any(|s| s.kind.twitch_only())
     }

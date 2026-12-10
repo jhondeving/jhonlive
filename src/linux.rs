@@ -86,6 +86,7 @@ fn launch_simple_window() -> i32 {
 
 pub(super) enum Output {
     Preview,
+    #[allow(dead_code)]
     Interactive,
     Recording { destination: PathBuf, temp: tempfile::NamedTempFile },
     Stream { server: RtmpUrl, key: String },
@@ -451,6 +452,7 @@ pub(crate) fn guard_screen_upload(pipeline: &gst::Pipeline) -> Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn interactive_pipeline(config: &Config, preview: PreviewCallback) -> Result<gst::Pipeline> {
     gst::init().context("no se pudo inicializar GStreamer")?;
     let mut inputs = Vec::new();

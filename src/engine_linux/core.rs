@@ -71,6 +71,7 @@ pub struct Stats {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameHealth {
     Missing,
+    #[allow(dead_code)]
     Black,
     Ok,
 }
@@ -221,6 +222,7 @@ impl Engine {
         }
     }
 
+    #[allow(dead_code)]
     pub fn in_transition(&self) -> bool {
         self.shared.in_transition.load(Ordering::Relaxed)
     }
@@ -268,6 +270,7 @@ impl Engine {
         *self.shared.chat.lock() = Arc::new(messages);
     }
 
+    #[allow(dead_code)]
     pub fn chat_messages(&self) -> Arc<Vec<ChatMessage>> {
         self.shared.chat.lock().clone()
     }

@@ -51,7 +51,9 @@ pub fn list_cameras() -> Vec<DeviceInfo> {
     devices.sort_by(|a, b| a.id.cmp(&b.id));
     devices
 }
+#[allow(dead_code)]
 pub fn screen_permission() -> bool { true }
+#[allow(dead_code)]
 pub fn request_screen_permission() {}
 
 fn pactl(args: &[&str]) -> Option<String> {
