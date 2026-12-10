@@ -145,26 +145,30 @@ fn build_output_pipeline(config: &Config, allow_mic: bool, allow_system: bool) -
 
     let main_enc = encoders::select_h264(config, main_w, main_h, config.output.video_bitrate_kbps, "encoder");
     let vert_enc = encoders::select_h264(config, vert_w, vert_h, config.vertical.bitrate_kbps.max(1500), "encoder_vertical");
-    let (main_caps, main_enc) = (main_enc.caps, main_enc.element);
-    let (vert_caps, vert_enc) = (vert_enc.caps, vert_enc.element);
 
     let mut description = format!(
         "appsrc name=video_src is-live=true do-timestamp=true format=time \
          caps=video/x-raw,format=BGRA,width={main_w},height={main_h},framerate={frame_rate}/1,pixel-aspect-ratio=1/1 \
          ! queue leaky=downstream max-size-buffers=2 \
          ! valve name=encoding_gate drop=true drop-mode=forward-sticky-events \
-         ! videoconvert n-threads=0 ! videorate \
-         ! {main_caps} ! {main_enc} ! h264parse \
+         ! videorate ! {} \
+         ! {} ! {} ! h264parse \
          ! video/x-h264,stream-format=avc,alignment=au \
          ! tee name=video_encoded allow-not-linked=true \
          appsrc name=video_src_vertical is-live=true do-timestamp=true format=time \
          caps=video/x-raw,format=BGRA,width={vert_w},height={vert_h},framerate={frame_rate}/1,pixel-aspect-ratio=1/1 \
          ! queue leaky=downstream max-size-buffers=2 \
          ! valve name=encoding_gate_vertical drop=true drop-mode=forward-sticky-events \
-         ! videoconvert n-threads=0 ! videorate \
-         ! {vert_caps} ! {vert_enc} ! h264parse \
+         ! videorate ! {} \
+         ! {} ! {} ! h264parse \
          ! video/x-h264,stream-format=avc,alignment=au \
-         ! tee name=video_encoded_vertical allow-not-linked=true"
+         ! tee name=video_encoded_vertical allow-not-linked=true",
+        main_enc.converter,
+        main_enc.caps,
+        main_enc.element,
+        vert_enc.converter,
+        vert_enc.caps,
+        vert_enc.element,
     );
 
     let has_pulse = gst::ElementFactory::find("pulsesrc").is_some();
