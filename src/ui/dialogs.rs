@@ -84,21 +84,21 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
         }
         NewSource::Browser => {
             #[cfg(target_os = "linux")]
-            {
+            if crate::engine::browser::find_browser_binary().is_none() {
                 window.push_notification(
-                    Notification::warning(tr("La fuente de navegador todavía no está disponible en Linux.", "Browser source is not yet available on Linux.")),
+                    Notification::warning(tr(
+                        "Instala Chromium, Chrome o Brave (o define MIDULIVE_BROWSER_BIN) para usar fuentes de navegador en Linux.",
+                        "Install Chromium, Chrome or Brave (or set MIDULIVE_BROWSER_BIN) to use browser sources on Linux.",
+                    )),
                     cx,
                 );
                 return;
             }
-            #[cfg(target_os = "macos")]
-            {
-                // La página, del tamaño del lienzo que se edita.
-                let (width, height) = m.canvas();
-                let browser = BrowserSource { width, height, ..BrowserSource::default() };
-                let id = m.add_source(tr("Navegador", "Browser").into(), SourceKind::Browser(browser), cx);
-                edit_source(m, id, window, cx);
-            }
+            // La página, del tamaño del lienzo que se edita.
+            let (width, height) = m.canvas();
+            let browser = BrowserSource { width, height, ..BrowserSource::default() };
+            let id = m.add_source(tr("Navegador", "Browser").into(), SourceKind::Browser(browser), cx);
+            edit_source(m, id, window, cx);
         }
         NewSource::Image => {
             let paths = cx.prompt_for_paths(PathPromptOptions {

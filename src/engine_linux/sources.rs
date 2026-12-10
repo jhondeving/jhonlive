@@ -16,7 +16,8 @@ use gst::prelude::*;
 use gstreamer as gst;
 use parking_lot::Mutex;
 
-use crate::config::{Scene, Source, SourceKind};
+use super::browser;
+use crate::config::{BrowserSource, Scene, Source, SourceKind};
 use crate::linux::{self, CaptureSource};
 
 /// Fotograma inmutable en BGRA listo para componer en el lienzo.
@@ -28,12 +29,12 @@ pub struct SourceFrame {
 
 struct SourceSlot {
     frame: Mutex<Option<(Arc<SourceFrame>, Instant)>>,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
 }
 
 impl SourceSlot {
     fn new() -> Arc<Self> {
-        Arc::new(Self { frame: Mutex::new(None), stop: AtomicBool::new(false) })
+        Arc::new(Self { frame: Mutex::new(None), stop: Arc::new(AtomicBool::new(false)) })
     }
 
     fn set(&self, frame: Arc<SourceFrame>) {
@@ -55,6 +56,7 @@ enum SourceKey {
     Color(u32),
     Text { text: String, size_x10: u32, rgb: u32 },
     Countdown { text: String, size_x10: u32, rgb: u32 },
+    Browser(BrowserSource),
 }
 
 impl SourceKey {
@@ -76,6 +78,7 @@ impl SourceKey {
                 size_x10: (c.style.size * 10.0).round() as u32,
                 rgb: c.style.rgb,
             }),
+            SourceKind::Browser(b) => Some(Self::Browser(b.clone())),
             _ => None,
         }
     }
@@ -84,7 +87,7 @@ impl SourceKey {
     /// se mantienen calientes al cambiar de escena u ocultar con el ojo, para
     /// no volver a abrir el diálogo del portal ni provocar cortes en directo.
     fn keep_warm(&self) -> bool {
-        matches!(self, Self::Display | Self::Window | Self::Camera(_))
+        matches!(self, Self::Display | Self::Window | Self::Camera(_) | Self::Browser(_))
     }
 }
 
@@ -209,6 +212,12 @@ impl SourceManager {
                 let frame = render_text_bgra(&mut self.font_system, &mut self.swash_cache, text, *size_x10 as f32 / 10.0, *rgb);
                 slot.set(frame);
                 None
+            }
+            SourceKey::Browser(spec) => {
+                let target_slot = slot.clone();
+                browser::spawn_browser(id, spec.clone(), slot.stop.clone(), move |frame| {
+                    target_slot.set(frame);
+                })
             }
         };
         RunningSource { key, slot, thread }

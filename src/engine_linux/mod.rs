@@ -1,4 +1,5 @@
 //! Motor nativo de Linux (PipeWire, V4L2, GStreamer y compositor multi-fuente).
+pub(crate) mod browser;
 pub mod compositor;
 mod core;
 pub mod devices;
