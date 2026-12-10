@@ -3,6 +3,7 @@ pub(crate) mod browser;
 pub mod compositor;
 mod core;
 pub mod devices;
+mod encoders;
 mod filters;
 mod replay;
 mod session;

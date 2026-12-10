@@ -13,10 +13,11 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use super::core::{DestState, DestStats, EncoderChannels, Shared};
+use super::encoders;
 use super::gpu::EncoderStatus;
 use super::replay::{DEFAULT_REPLAY_SECS, ReplayBuffer};
 use super::sources::SourceFrame;
-use crate::config::{AudioSettings, Canvas, Config, Destination, EncoderKind};
+use crate::config::{AudioSettings, Canvas, Config, Destination};
 use crate::i18n::tr;
 use crate::linux;
 use crate::rtmp_url::RtmpUrl;
@@ -136,36 +137,16 @@ impl Worker {
     }
 }
 
-fn encoder_spec(config: &Config, width: u32, height: u32, bitrate: u32, name: &str) -> (String, String) {
-    let frame_rate = config.video.fps.clamp(15, 60);
-    let keyframe = config.output.keyframe_interval_sec * frame_rate;
-    let raw_caps = |format| {
-        format!("video/x-raw,format={format},width={width},height={height},framerate={frame_rate}/1,pixel-aspect-ratio=1/1")
-    };
-    let hardware_caps = raw_caps("NV12");
-    let hardware_encoder = format!(
-        "vah264enc name={name} rate-control=cbr b-frames=0 bitrate={bitrate} key-int-max={keyframe}"
-    );
-    if config.output.encoder != EncoderKind::H264Software
-        && linux::hardware_encoder_works(&hardware_caps, &hardware_encoder)
-    {
-        (hardware_caps, hardware_encoder)
-    } else {
-        (
-            raw_caps("I420"),
-            format!("x264enc name={name} speed-preset=veryfast tune=zerolatency bitrate={bitrate} key-int-max={keyframe}"),
-        )
-    }
-}
-
 fn build_output_pipeline(config: &Config, allow_mic: bool, allow_system: bool) -> Result<gst::Pipeline> {
     gst::init().context("no se pudo inicializar GStreamer")?;
     let frame_rate = config.video.fps.clamp(15, 60);
     let (main_w, main_h) = (config.video.width.max(320), config.video.height.max(180));
     let (vert_w, vert_h) = (config.vertical.width.max(360), config.vertical.height.max(640));
 
-    let (main_caps, main_enc) = encoder_spec(config, main_w, main_h, config.output.video_bitrate_kbps, "encoder");
-    let (vert_caps, vert_enc) = encoder_spec(config, vert_w, vert_h, config.vertical.bitrate_kbps.max(1500), "encoder_vertical");
+    let main_enc = encoders::select_h264(config, main_w, main_h, config.output.video_bitrate_kbps, "encoder");
+    let vert_enc = encoders::select_h264(config, vert_w, vert_h, config.vertical.bitrate_kbps.max(1500), "encoder_vertical");
+    let (main_caps, main_enc) = (main_enc.caps, main_enc.element);
+    let (vert_caps, vert_enc) = (vert_enc.caps, vert_enc.element);
 
     let mut description = format!(
         "appsrc name=video_src is-live=true do-timestamp=true format=time \
@@ -599,14 +580,14 @@ impl<'a> Outputs<'a> {
         if stats.recording || self.streams.values().any(|s| s.canvas == Canvas::Main && s.branch.is_some()) {
             if let Some(factory) = self.pipeline.by_name("encoder").and_then(|e| e.factory()) {
                 encoders.push(EncoderStatus {
-                    name: if factory.name() == "vah264enc" { "VA-API H.264" } else { "x264 H.264" },
+                    name: encoders::label_for_factory(factory.name().as_str(), false),
                 });
             }
         }
         if self.streams.values().any(|s| s.canvas == Canvas::Vertical && s.branch.is_some()) {
             if let Some(factory) = self.pipeline.by_name("encoder_vertical").and_then(|e| e.factory()) {
                 encoders.push(EncoderStatus {
-                    name: if factory.name() == "vah264enc" { "VA-API H.264 (9:16)" } else { "x264 H.264 (9:16)" },
+                    name: encoders::label_for_factory(factory.name().as_str(), true),
                 });
             }
         }

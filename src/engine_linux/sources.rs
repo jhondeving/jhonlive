@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,15 +30,21 @@ pub struct SourceFrame {
 struct SourceSlot {
     frame: Mutex<Option<(Arc<SourceFrame>, Instant)>>,
     stop: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
 }
 
 impl SourceSlot {
-    fn new() -> Arc<Self> {
-        Arc::new(Self { frame: Mutex::new(None), stop: Arc::new(AtomicBool::new(false)) })
+    fn new(generation: Arc<AtomicU64>) -> Arc<Self> {
+        Arc::new(Self {
+            frame: Mutex::new(None),
+            stop: Arc::new(AtomicBool::new(false)),
+            generation,
+        })
     }
 
     fn set(&self, frame: Arc<SourceFrame>) {
         *self.frame.lock() = Some((frame, Instant::now()));
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     fn get(&self) -> Option<(Arc<SourceFrame>, Instant)> {
@@ -108,6 +114,7 @@ impl RunningSource {
 
 pub struct SourceManager {
     sources: HashMap<u64, RunningSource>,
+    generation: Arc<AtomicU64>,
     font_system: FontSystem,
     swash_cache: SwashCache,
 }
@@ -116,9 +123,16 @@ impl SourceManager {
     pub fn new() -> Self {
         Self {
             sources: HashMap::new(),
+            generation: Arc::new(AtomicU64::new(0)),
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
         }
+    }
+
+    /// Contador monotónico que solo avanza cuando alguna fuente produce un
+    /// fotograma nuevo o cambia el conjunto de fuentes activas.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Sincroniza los productores con todas las escenas y la escena activa:
@@ -165,6 +179,7 @@ impl SourceManager {
         for id in to_remove {
             if let Some(running) = self.sources.remove(&id) {
                 running.stop();
+                self.generation.fetch_add(1, Ordering::Release);
             }
         }
 
@@ -190,7 +205,7 @@ impl SourceManager {
     }
 
     fn start_source(&mut self, id: u64, key: SourceKey) -> RunningSource {
-        let slot = SourceSlot::new();
+        let slot = SourceSlot::new(self.generation.clone());
         let thread = match &key {
             SourceKey::Display => spawn_pipewire(id, CaptureSource::Monitor, slot.clone()),
             SourceKey::Window => spawn_pipewire(id, CaptureSource::Window, slot.clone()),

@@ -3,6 +3,8 @@
 //! de chat y alertas de Twitch.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -67,8 +69,87 @@ struct FadeState {
     kind: TransitionKind,
     started: Instant,
     duration: Duration,
-    from_main: Option<Vec<u8>>,
-    from_vertical: Option<Vec<u8>>,
+    from_main: Option<Arc<SourceFrame>>,
+    from_vertical: Option<Arc<SourceFrame>>,
+}
+
+/// Firma ligera de todo lo que afecta al resultado de un lienzo.
+/// Si coincide con el fotograma anterior y no hay transición activa,
+/// el compositor salta `compose_canvas`, `downscale_bgra` y la subida GPU.
+#[allow(clippy::too_many_arguments)]
+fn canvas_fingerprint(
+    canvas_kind: Canvas,
+    out_w: u32,
+    out_h: u32,
+    canvas_w: f32,
+    canvas_h: f32,
+    show_preview: bool,
+    scene: &Scene,
+    sources_gen: u64,
+    chat_msgs: &[ChatMessage],
+    chat_highlight: Option<&ChatHighlight>,
+    twitch_alert: Option<&TwitchAlert>,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    (canvas_kind as u8).hash(&mut h);
+    out_w.hash(&mut h);
+    out_h.hash(&mut h);
+    canvas_w.to_bits().hash(&mut h);
+    canvas_h.to_bits().hash(&mut h);
+    show_preview.hash(&mut h);
+    scene.id.hash(&mut h);
+    sources_gen.hash(&mut h);
+    scene.sources.len().hash(&mut h);
+    for s in &scene.sources {
+        s.id.hash(&mut h);
+        s.opacity.to_bits().hash(&mut h);
+        let l = s.layout(canvas_kind);
+        l.visible.hash(&mut h);
+        l.x.to_bits().hash(&mut h);
+        l.y.to_bits().hash(&mut h);
+        l.w.to_bits().hash(&mut h);
+        l.h.to_bits().hash(&mut h);
+        l.crop.left.to_bits().hash(&mut h);
+        l.crop.top.to_bits().hash(&mut h);
+        l.crop.right.to_bits().hash(&mut h);
+        l.crop.bottom.to_bits().hash(&mut h);
+        (s.effects.mask as u8).hash(&mut h);
+        s.effects.radius.to_bits().hash(&mut h);
+        s.effects.border_width.to_bits().hash(&mut h);
+        s.effects.border_rgb.hash(&mut h);
+        if let Some(ck) = &s.effects.chroma_key {
+            true.hash(&mut h);
+            ck.key_rgb.hash(&mut h);
+            ck.similarity.to_bits().hash(&mut h);
+            ck.smoothness.to_bits().hash(&mut h);
+            ck.spill.to_bits().hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+    }
+    chat_msgs.len().hash(&mut h);
+    if let Some(last) = chat_msgs.last() {
+        last.content.name.hash(&mut h);
+        last.content.text.hash(&mut h);
+    }
+    if let Some(hi) = chat_highlight {
+        true.hash(&mut h);
+        hi.name.hash(&mut h);
+        hi.text.hash(&mut h);
+        hi.color.hash(&mut h);
+        hi.background.hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
+    if let Some(al) = twitch_alert {
+        true.hash(&mut h);
+        al.name.hash(&mut h);
+        al.title.hash(&mut h);
+        al.text.hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
+    h.finish()
 }
 
 struct OverlayRenderer {
@@ -187,8 +268,10 @@ fn run_loop(
     let mut fps_window = Instant::now();
     let mut frames_in_window = 0u64;
     let mut last_scene_id: Option<u64> = None;
-    let mut last_main_buf: Option<Vec<u8>> = None;
-    let mut last_vert_buf: Option<Vec<u8>> = None;
+    let mut last_main: Option<Arc<SourceFrame>> = None;
+    let mut last_vert: Option<Arc<SourceFrame>> = None;
+    let mut last_main_sig: Option<u64> = None;
+    let mut last_vert_sig: Option<u64> = None;
     let mut fade: Option<FadeState> = None;
 
     while !stop.load(Ordering::Relaxed) {
@@ -204,7 +287,7 @@ fn run_loop(
             )
         };
 
-        // Detecta cambio de escena para lanzar transición (Fade / FadeToBlack).
+        // Detecta cambio de escena para lanzar transición (Fade / FadeToBlack / Slide / Swipe).
         if last_scene_id.is_some_and(|prev| prev != scene.id) {
             let transition = shared.transition.lock().clone();
             let duration = transition.duration();
@@ -213,10 +296,12 @@ fn run_loop(
                     kind: transition.kind,
                     started: Instant::now(),
                     duration,
-                    from_main: last_main_buf.clone(),
-                    from_vertical: last_vert_buf.clone(),
+                    from_main: last_main.clone(),
+                    from_vertical: last_vert.clone(),
                 });
             }
+            last_main_sig = None;
+            last_vert_sig = None;
         }
         last_scene_id = Some(scene.id);
 
@@ -249,6 +334,8 @@ fn run_loop(
                 let _ = shared.preview_tx.try_send(());
             }
             shared.in_transition.store(false, Ordering::Relaxed);
+            last_main_sig = None;
+            last_vert_sig = None;
             std::thread::sleep(Duration::from_millis(50));
             fps_window = Instant::now();
             frames_in_window = 0;
@@ -258,6 +345,7 @@ fn run_loop(
         let chat_msgs = shared.chat.lock().clone();
         let chat_highlight = shared.chat_highlight.lock().clone();
         let twitch_alert = shared.twitch_alert.lock().clone();
+        let sources_gen = sources.generation();
 
         let fade_alpha = fade.as_ref().map(|f| {
             let t = f.started.elapsed().as_secs_f32() / f.duration.as_secs_f32().max(0.001);
@@ -270,6 +358,7 @@ fn run_loop(
 
         let mut health = Vec::with_capacity(scene.sources.len());
         let mut native_sizes = HashMap::with_capacity(scene.sources.len());
+        let mut updated_meta = false;
 
         // Lienzo principal (Horizontal): resolución nativa al grabar/emitir, preview en reposo.
         let mut produced = false;
@@ -279,42 +368,72 @@ fn run_loop(
             } else {
                 (pw, ph)
             };
-            let mut main_buf = compose_canvas(
+            let main_sig = canvas_fingerprint(
                 Canvas::Main,
                 out_w,
                 out_h,
                 canvas_w,
                 canvas_h,
+                show_main,
                 &scene,
-                &sources,
-                &mut overlays,
+                sources_gen,
                 &chat_msgs,
                 chat_highlight.as_ref(),
                 twitch_alert.as_ref(),
-                Some(&mut health),
-                Some(&mut native_sizes),
             );
-            if let (Some(f), Some(alpha)) = (&fade, fade_alpha)
-                && let Some(prev) = &f.from_main
-            {
-                transitions::apply(&mut main_buf, prev, out_w, out_h, f.kind, alpha);
-            }
-            last_main_buf = Some(main_buf.clone());
+            let main_dirty = fade.is_some()
+                || last_main_sig != Some(main_sig)
+                || last_main.as_ref().is_none_or(|f| f.width != out_w || f.height != out_h);
 
-            if has_main_out && let Some(tx) = encoder_tx.lock().main.as_ref() {
-                let encoded_frame = Arc::new(SourceFrame { width: out_w, height: out_h, bgra: main_buf.clone() });
-                let _ = tx.try_send(encoded_frame);
-            }
-            if show_main {
-                let preview_buf = if (out_w, out_h) == (pw, ph) {
-                    main_buf
-                } else {
-                    downscale_bgra(&main_buf, out_w, out_h, pw, ph)
-                };
-                if let Some(render_image) = to_render_image(pw, ph, preview_buf) {
-                    *shared.preview_main.lock() = Some((render_image, Instant::now()));
-                    produced = true;
+            if main_dirty {
+                let mut main_buf = compose_canvas(
+                    Canvas::Main,
+                    out_w,
+                    out_h,
+                    canvas_w,
+                    canvas_h,
+                    &scene,
+                    &sources,
+                    &mut overlays,
+                    &chat_msgs,
+                    chat_highlight.as_ref(),
+                    twitch_alert.as_ref(),
+                    Some(&mut health),
+                    Some(&mut native_sizes),
+                );
+                updated_meta = true;
+                if let (Some(f), Some(alpha)) = (&fade, fade_alpha)
+                    && let Some(prev) = &f.from_main
+                    && prev.width == out_w
+                    && prev.height == out_h
+                {
+                    transitions::apply(&mut main_buf, &prev.bgra, out_w, out_h, f.kind, alpha);
                 }
+
+                let main_frame = Arc::new(SourceFrame { width: out_w, height: out_h, bgra: main_buf });
+                last_main = Some(main_frame.clone());
+                last_main_sig = Some(main_sig);
+
+                if has_main_out && let Some(tx) = encoder_tx.lock().main.as_ref() {
+                    let _ = tx.try_send(main_frame.clone());
+                }
+                if show_main {
+                    let preview_buf = if (out_w, out_h) == (pw, ph) {
+                        main_frame.bgra.clone()
+                    } else {
+                        downscale_bgra(&main_frame.bgra, out_w, out_h, pw, ph)
+                    };
+                    if let Some(render_image) = to_render_image(pw, ph, preview_buf) {
+                        *shared.preview_main.lock() = Some((render_image, Instant::now()));
+                        produced = true;
+                    }
+                }
+            } else if has_main_out
+                && let Some(cached) = &last_main
+                && let Some(tx) = encoder_tx.lock().main.as_ref()
+            {
+                // Sin cambios visuales: reenvía referencia Arc (zero-copy) para mantener FPS estables.
+                let _ = tx.try_send(cached.clone());
             }
         }
 
@@ -326,48 +445,81 @@ fn run_loop(
             } else {
                 (vpw, vph)
             };
-            let collect_meta = !(show_main || has_main_out);
-            let mut vert_buf = compose_canvas(
+            let vert_sig = canvas_fingerprint(
                 Canvas::Vertical,
                 vout_w,
                 vout_h,
                 vw_cfg.max(1) as f32,
                 vh_cfg.max(1) as f32,
+                show_vertical,
                 &scene,
-                &sources,
-                &mut overlays,
+                sources_gen,
                 &chat_msgs,
                 chat_highlight.as_ref(),
                 twitch_alert.as_ref(),
-                collect_meta.then_some(&mut health),
-                collect_meta.then_some(&mut native_sizes),
             );
-            if let (Some(f), Some(alpha)) = (&fade, fade_alpha)
-                && let Some(prev) = &f.from_vertical
-            {
-                transitions::apply(&mut vert_buf, prev, vout_w, vout_h, f.kind, alpha);
-            }
-            last_vert_buf = Some(vert_buf.clone());
+            let vert_dirty = fade.is_some()
+                || last_vert_sig != Some(vert_sig)
+                || last_vert.as_ref().is_none_or(|f| f.width != vout_w || f.height != vout_h);
 
-            if has_vert_out && let Some(tx) = encoder_tx.lock().vertical.as_ref() {
-                let encoded_frame = Arc::new(SourceFrame { width: vout_w, height: vout_h, bgra: vert_buf.clone() });
-                let _ = tx.try_send(encoded_frame);
-            }
-            if show_vertical {
-                let preview_buf = if (vout_w, vout_h) == (vpw, vph) {
-                    vert_buf
-                } else {
-                    downscale_bgra(&vert_buf, vout_w, vout_h, vpw, vph)
-                };
-                if let Some(render_image) = to_render_image(vpw, vph, preview_buf) {
-                    *shared.preview_vertical.lock() = Some((render_image, Instant::now()));
-                    produced = true;
+            if vert_dirty {
+                let collect_meta = !(show_main || has_main_out);
+                let mut vert_buf = compose_canvas(
+                    Canvas::Vertical,
+                    vout_w,
+                    vout_h,
+                    vw_cfg.max(1) as f32,
+                    vh_cfg.max(1) as f32,
+                    &scene,
+                    &sources,
+                    &mut overlays,
+                    &chat_msgs,
+                    chat_highlight.as_ref(),
+                    twitch_alert.as_ref(),
+                    collect_meta.then_some(&mut health),
+                    collect_meta.then_some(&mut native_sizes),
+                );
+                if collect_meta {
+                    updated_meta = true;
                 }
+                if let (Some(f), Some(alpha)) = (&fade, fade_alpha)
+                    && let Some(prev) = &f.from_vertical
+                    && prev.width == vout_w
+                    && prev.height == vout_h
+                {
+                    transitions::apply(&mut vert_buf, &prev.bgra, vout_w, vout_h, f.kind, alpha);
+                }
+
+                let vert_frame = Arc::new(SourceFrame { width: vout_w, height: vout_h, bgra: vert_buf });
+                last_vert = Some(vert_frame.clone());
+                last_vert_sig = Some(vert_sig);
+
+                if has_vert_out && let Some(tx) = encoder_tx.lock().vertical.as_ref() {
+                    let _ = tx.try_send(vert_frame.clone());
+                }
+                if show_vertical {
+                    let preview_buf = if (vout_w, vout_h) == (vpw, vph) {
+                        vert_frame.bgra.clone()
+                    } else {
+                        downscale_bgra(&vert_frame.bgra, vout_w, vout_h, vpw, vph)
+                    };
+                    if let Some(render_image) = to_render_image(vpw, vph, preview_buf) {
+                        *shared.preview_vertical.lock() = Some((render_image, Instant::now()));
+                        produced = true;
+                    }
+                }
+            } else if has_vert_out
+                && let Some(cached) = &last_vert
+                && let Some(tx) = encoder_tx.lock().vertical.as_ref()
+            {
+                let _ = tx.try_send(cached.clone());
             }
         }
 
-        *shared.native_sizes.lock() = native_sizes;
-        *shared.health.lock() = health;
+        if updated_meta {
+            *shared.native_sizes.lock() = native_sizes;
+            *shared.health.lock() = health;
+        }
 
         if produced {
             shared.preview_frames.fetch_add(1, Ordering::Relaxed);
@@ -666,5 +818,19 @@ mod tests {
         blit_bgra(&mut canvas, 4, 4, &blue_half, (0.0, 0.0, 2.0, 2.0), [0.0, 0.0, 1.0, 1.0], 0.5, &no_fx);
         assert!(canvas[0] > 100 && canvas[2] > 100);
         assert_eq!(&canvas[8..12], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn canvas_fingerprint_detects_generation_and_opacity_changes() {
+        let mut scene = Scene::new("Test");
+        let s1 = canvas_fingerprint(Canvas::Main, 1280, 720, 1920.0, 1080.0, true, &scene, 1, &[], None, None);
+        let s2 = canvas_fingerprint(Canvas::Main, 1280, 720, 1920.0, 1080.0, true, &scene, 1, &[], None, None);
+        let s3 = canvas_fingerprint(Canvas::Main, 1280, 720, 1920.0, 1080.0, true, &scene, 2, &[], None, None);
+        assert_eq!(s1, s2);
+        assert_ne!(s1, s3);
+
+        scene.id += 1;
+        let s4 = canvas_fingerprint(Canvas::Main, 1280, 720, 1920.0, 1080.0, true, &scene, 1, &[], None, None);
+        assert_ne!(s1, s4);
     }
 }
