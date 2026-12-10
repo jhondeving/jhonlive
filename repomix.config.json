@@ -1,0 +1,24 @@
+{
+  "output": {
+    "style": "xml",
+    "compress": true,
+    "removeComments": false,
+    "removeEmptyLines": true,
+    "showLineNumbers": true
+  },
+  "ignore": {
+    "useGitignore": true,
+    "useDefaultPatterns": true,
+    "customPatterns": [
+      "vendor/**",
+      "target/**",
+      "web/**",
+      "docs/superpowers/**",
+      "THIRD_PARTY_LICENSES.md",
+      "Cargo.lock",
+      "*.mp4",
+      "*.png",
+      "*.icns"
+    ]
+  }
+}

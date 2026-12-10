@@ -9,14 +9,38 @@ publish = false
 anyhow = "1.0.104"
 arrayvec = "0.7.8"
 async-channel = "2.5.0"
-bytes = "1.12.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
-dispatch2 = "0.3.1"
 getrandom = "0.3"
 gpui-kit = "0.10.0"
 log = "0.4.35"
+parking_lot = "0.13.0"
+rustix = { version = "1", features = ["event", "fs"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11"
+tempfile = "3.27.0"
+webpki-roots = "1.0.12"
+platform = { package = "midulive-platform", path = "crates/platform" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "screencast"] }
+cosmic-text = "0.19"
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+futures-util = "0.3"
+gstreamer = "0.25.4"
+gstreamer-allocators = "0.25"
+gstreamer-app = "0.25.2"
+gstreamer-video = "0.25"
+image = { version = "0.25.1", default-features = false, features = ["png", "jpeg", "gif"] }
+smallvec = "1"
+tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+bytes = "1.12.1"
+dispatch2 = "0.3.1"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-core-foundation = "0.3"
@@ -26,15 +50,6 @@ objc2-core-media = "0.3"
 objc2-core-video = { version = "0.3", features = ["objc2-io-surface"] }
 objc2-foundation = "0.3"
 objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
-parking_lot = "0.13.0"
-platform = { package = "midulive-platform", path = "crates/platform" }
-rustix = { version = "1", features = ["event", "fs"] }
-rustls = "0.23"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.11"
-tempfile = "3.27.0"
-webpki-roots = "1.0.12"
 
 [workspace]
 members = ["crates/platform"]

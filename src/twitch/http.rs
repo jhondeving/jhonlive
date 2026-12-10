@@ -75,7 +75,7 @@ pub fn tls_connect(
     sock.set_write_timeout(Some(timeout))?;
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| anyhow!(tr("Nombre de servidor inválido para TLS", "Invalid server name for TLS")))?;
-    let conn = rustls::ClientConnection::new(crate::engine::rtmp::tls_config(), name)?;
+    let conn = rustls::ClientConnection::new(crate::tls::client_config(), name)?;
     Ok(rustls::StreamOwned::new(conn, sock))
 }
 

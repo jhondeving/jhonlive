@@ -2,53 +2,18 @@
 
 use super::flv::{Amf, MediaPacket, PacketKind, amf_decode_all};
 use crate::i18n::tr;
+pub use crate::rtmp_url::parse_url;
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashMap;
 use bytes::Bytes;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const OUT_CHUNK_SIZE: usize = 4096;
 const CONTROL_READS_PER_POLL: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_DEADLINE: Duration = Duration::from_secs(15);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RtmpUrl {
-    pub tls: bool,
-    pub host: String,
-    pub port: u16,
-    pub app: String,
-    pub tc_url: String,
-}
-
-pub fn parse_url(server: &str) -> Result<RtmpUrl> {
-    let server = server.trim();
-    let (tls, rest) = if let Some(rest) = server.strip_prefix("rtmps://") {
-        (true, rest)
-    } else if let Some(rest) = server.strip_prefix("rtmp://") {
-        (false, rest)
-    } else {
-        bail!("{}", tr("La URL debe empezar por rtmp:// o rtmps://", "The URL must start with rtmp:// or rtmps://"));
-    };
-    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    if authority.is_empty() {
-        bail!("{}", tr("Falta el servidor en la URL", "The URL is missing the server"));
-    }
-    let default_port = if tls { 443 } else { 1935 };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
-            (host.to_string(), port.parse::<u16>().context(tr("Puerto inválido", "Invalid port"))?)
-        }
-        _ => (authority.to_string(), default_port),
-    };
-    let app = path.trim_matches('/').to_string();
-    let scheme = if tls { "rtmps" } else { "rtmp" };
-    let tc_url = format!("{scheme}://{host}:{port}/{app}");
-    Ok(RtmpUrl { tls, host, port, app, tc_url })
-}
 
 enum Transport {
     Plain(TcpStream),
@@ -123,19 +88,6 @@ fn write_all_vectored(w: &mut impl Write, mut bufs: &mut [IoSlice<'_>]) -> io::R
         }
     }
     Ok(())
-}
-
-pub(crate) fn tls_config() -> Arc<rustls::ClientConfig> {
-    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            Arc::new(
-                rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth(),
-            )
-        })
-        .clone()
 }
 
 // ---------- Lectura de chunks ----------
@@ -464,7 +416,7 @@ impl RtmpClient {
         let io = if url.tls {
             let name = rustls::pki_types::ServerName::try_from(url.host.clone())
                 .map_err(|_| anyhow!("{}", tr("Nombre de servidor inválido para TLS", "Invalid server name for TLS")))?;
-            let conn = rustls::ClientConnection::new(tls_config(), name)?;
+            let conn = rustls::ClientConnection::new(crate::tls::client_config(), name)?;
             Transport::Tls(Box::new(rustls::StreamOwned::new(conn, sock)))
         } else {
             Transport::Plain(sock)
@@ -927,19 +879,6 @@ mod tests {
         received.resize(expected.len(), 0);
         peer.read_exact(&mut received).unwrap();
         assert_eq!(received, expected);
-    }
-
-    #[test]
-    fn parses_urls() {
-        let u = parse_url("rtmps://a.rtmps.youtube.com:443/live2").unwrap();
-        assert_eq!((u.tls, u.host.as_str(), u.port, u.app.as_str()), (true, "a.rtmps.youtube.com", 443, "live2"));
-        let u = parse_url("rtmp://live.twitch.tv/app/").unwrap();
-        assert_eq!((u.tls, u.port, u.app.as_str()), (false, 1935, "app"));
-        assert_eq!(u.tc_url, "rtmp://live.twitch.tv:1935/app");
-        let u = parse_url("rtmp://127.0.0.1:1936/live/extra").unwrap();
-        assert_eq!(u.app, "live/extra");
-        assert!(parse_url("http://example.com/x").is_err());
-        assert!(parse_url("rtmp:///app").is_err());
     }
 
     fn roundtrip(ts: u32, len: usize, out_chunk: usize, feed_step: usize) {
