@@ -19,7 +19,7 @@ use std::sync::{
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 
 use super::sources::SourceFrame;
 use crate::config::BrowserSource;
@@ -94,11 +94,14 @@ fn run_browser(
         .args([
             "--headless=new",
             "--ozone-platform=headless",
+            "--incognito",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-crash-reporter",
             "--disable-dev-shm-usage",
             "--disable-gpu-sandbox",
+            "--disk-cache-size=1",
+            "--media-cache-size=1",
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows",
             "--disable-renderer-backgrounding",
@@ -155,10 +158,53 @@ fn http_get_localhost(port: u16, path: &str) -> Result<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw)?;
-    let (_, body) = raw.split_once("\r\n\r\n").ok_or_else(|| anyhow!("respuesta HTTP inválida"))?;
-    Ok(body.to_string())
+    stream.flush()?;
+    read_http_body(&mut stream)
+}
+
+/// Lee una respuesta HTTP/1.1 respetando `Content-Length` sin esperar EOF,
+/// porque el servidor DevTools de Chromium mantiene la conexión abierta (keep-alive)
+/// incluso cuando se envía `Connection: close`.
+fn read_http_body(reader: &mut impl Read) -> Result<String> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            bail!("cabeceras HTTP demasiado grandes");
+        }
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            bail!("conexión cerrada antes de completar cabeceras HTTP");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let headers = std::str::from_utf8(&buf[..header_end]).context("cabeceras HTTP no UTF-8")?;
+    let content_len = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim().eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok())?
+        });
+
+    let mut body = buf[header_end..].to_vec();
+    if let Some(len) = content_len {
+        if body.len() < len {
+            let remaining = len - body.len();
+            let start = body.len();
+            body.resize(len, 0);
+            reader.read_exact(&mut body[start..start + remaining])?;
+        } else {
+            body.truncate(len);
+        }
+    } else {
+        reader.read_to_end(&mut body)?;
+    }
+
+    String::from_utf8(body).context("cuerpo HTTP no UTF-8")
 }
 
 fn drive_cdp(
@@ -184,6 +230,8 @@ fn drive_cdp(
     };
 
     send_cmd(&mut ws, "Page.enable", serde_json::json!({}))?;
+    send_cmd(&mut ws, "Network.enable", serde_json::json!({}))?;
+    send_cmd(&mut ws, "Network.setCacheDisabled", serde_json::json!({ "cacheDisabled": true }))?;
     send_cmd(
         &mut ws,
         "Emulation.setDeviceMetricsOverride",
@@ -398,5 +446,13 @@ mod tests {
         let js = css_injection_script("body { background: \"transparent\"; }");
         assert!(js.contains("document.createElement('style')"));
         assert!(js.contains("\\\"transparent\\\""));
+    }
+
+    #[test]
+    fn reads_keep_alive_http_body_by_content_length() {
+        let payload = b"HTTP/1.1 200 OK\r\nContent-Length:13\r\nContent-Type:application/json\r\n\r\n[{\"ok\":true}]EXTRA_KEEPALIVE";
+        let mut cursor = std::io::Cursor::new(&payload[..]);
+        let body = read_http_body(&mut cursor).expect("parse body");
+        assert_eq!(body, "[{\"ok\":true}]");
     }
 }
