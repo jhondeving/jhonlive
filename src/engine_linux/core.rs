@@ -318,6 +318,10 @@ impl Engine {
     }
 
     pub fn resync_stream(&self) -> bool { false }
+    pub fn save_replay(&self) -> Result<PathBuf> {
+        let dir = self.config.lock().output.record_dir.clone();
+        self.worker.lock().save_replay(&dir)
+    }
     pub fn stop_stream(&self) { self.worker.lock().stop_stream(); }
     pub fn stop_record(&self) -> Option<PathBuf> { self.worker.lock().stop_record() }
     pub fn wait_for_outputs(&self) { self.worker.lock().join(); }

@@ -2,8 +2,11 @@
 pub mod compositor;
 mod core;
 pub mod devices;
+mod filters;
+mod replay;
 mod session;
 mod sources;
+mod transitions;
 
 pub use core::{DestState, DestStats, Engine, FrameHealth, Stats};
 

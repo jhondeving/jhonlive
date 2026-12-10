@@ -1835,6 +1835,25 @@ impl Render for Shell {
             .on_action(on(main, |_, _: &ShowAbout, window, cx| super::about::open(window, cx)))
             .on_action(on(main, |m, _: &ToggleStream, window, cx| m.toggle_stream(window, cx)))
             .on_action(on(main, |m, _: &ToggleRecord, window, cx| m.toggle_record(window, cx)))
+            .on_action(on(main, |m, _: &super::SaveReplay, window, cx| {
+                #[cfg(target_os = "linux")]
+                match m.engine.save_replay() {
+                    Ok(path) => window.push_notification(
+                        Notification::success(trf!(
+                            "Clip guardado en {}",
+                            "Replay saved to {}",
+                            path.display()
+                        )),
+                        cx,
+                    ),
+                    Err(err) => window.push_notification(
+                        Notification::warning(format!("{err:#}")),
+                        cx,
+                    ),
+                }
+                #[cfg(target_os = "macos")]
+                let _ = (m, window, cx);
+            }))
             .on_action(on(main, |m, _: &DeleteSelected, _, cx| m.delete_selected(cx)))
             .on_action(on(main, |m, _: &Undo, _, cx| m.undo(cx)))
             .on_action(on(main, |m, _: &Redo, _, cx| m.redo(cx)))

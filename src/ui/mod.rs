@@ -52,7 +52,7 @@ use std::borrow::Cow;
 actions!(
     midulive,
     [
-        Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
+        Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, SaveReplay, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
         Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, Undo, Redo, CopyItem, PasteItem,
         ToggleChatPanel, ChatZoomIn, ChatZoomOut
     ]
@@ -314,6 +314,7 @@ fn bind_keys(cx: &mut App) {
         bind("secondary-,", Box::new(OpenSettings), None),
         bind("secondary-shift-s", Box::new(ToggleStream), None),
         bind("secondary-shift-r", Box::new(ToggleRecord), None),
+        bind("secondary-shift-b", Box::new(SaveReplay), None),
         bind("secondary-1", Box::new(Scene1), None),
         bind("secondary-2", Box::new(Scene2), None),
         bind("secondary-3", Box::new(Scene3), None),

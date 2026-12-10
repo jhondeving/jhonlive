@@ -14,6 +14,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use super::core::{DestState, DestStats, EncoderChannels, Shared};
 use super::gpu::EncoderStatus;
+use super::replay::{DEFAULT_REPLAY_SECS, ReplayBuffer};
 use super::sources::SourceFrame;
 use crate::config::{AudioSettings, Canvas, Config, Destination, EncoderKind};
 use crate::i18n::tr;
@@ -23,6 +24,7 @@ use crate::rtmp_url::RtmpUrl;
 pub(super) enum Control {
     Stream { id: u64, canvas: Canvas, server: RtmpUrl, key: String },
     Record { path: PathBuf, temp: tempfile::NamedTempFile },
+    SaveReplay(PathBuf),
     StopDestination(u64),
     StopStream,
     StopRecord,
@@ -115,6 +117,13 @@ impl Worker {
         Ok((path.clone(), Control::Record { path, temp }))
     }
 
+    pub fn save_replay(&self, dir: &str) -> Result<PathBuf> {
+        let time = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+        let path = Path::new(dir).join(format!("Midulive_Replay_{time}.mp4"));
+        self.send(Control::SaveReplay(path.clone()))?;
+        Ok(path)
+    }
+
     pub fn stop_destination(&self, id: u64) { let _ = self.send(Control::StopDestination(id)); }
     pub fn stop_stream(&self) { let _ = self.send(Control::StopStream); }
     pub fn stop_record(&self) -> Option<PathBuf> { let _ = self.send(Control::StopRecord); None }
@@ -178,12 +187,13 @@ fn build_output_pipeline(config: &Config, allow_mic: bool, allow_system: bool) -
     );
 
     let has_pulse = gst::ElementFactory::find("pulsesrc").is_some();
-    let mut audio = Vec::new();
+    let has_dyn = gst::ElementFactory::find("audiodynamic").is_some();
+    let mut audio: Vec<(&str, f32, bool)> = Vec::new();
     if has_pulse && allow_mic && config.audio.mic_enabled {
-        audio.push(("pulsesrc name=microphone", if config.audio.mic_muted { 0. } else { config.audio.mic_volume }));
+        audio.push(("pulsesrc name=microphone", if config.audio.mic_muted { 0. } else { config.audio.mic_volume }, true));
     }
     if has_pulse && allow_system && config.audio.system_enabled {
-        audio.push(("pulsesrc name=desktop_audio device=@DEFAULT_MONITOR@", if config.audio.system_muted { 0. } else { config.audio.system_volume }));
+        audio.push(("pulsesrc name=desktop_audio device=@DEFAULT_MONITOR@", if config.audio.system_muted { 0. } else { config.audio.system_volume }, false));
     }
     if !audio.is_empty() {
         let audio_bitrate = config.output.audio_bitrate_kbps * 1000;
@@ -195,10 +205,17 @@ fn build_output_pipeline(config: &Config, allow_mic: bool, allow_system: bool) -
              ! audio/mpeg,mpegversion=4,stream-format=raw \
              ! tee name=audio_encoded allow-not-linked=true"
         ));
-        for (index, (source, volume)) in audio.iter().enumerate() {
+        for (index, (source, volume, is_mic)) in audio.iter().enumerate() {
+            // Cadena de voz nativa (compresor suave + limitador) sobre el micrófono.
+            let voice_fx = if *is_mic && has_dyn {
+                " ! audiodynamic characteristics=soft-clipping mode=compressor threshold=0.25 ratio=3.0 \
+                  ! audiodynamic characteristics=hard-clipping mode=limiter threshold=0.92"
+            } else {
+                ""
+            };
             description.push_str(&format!(
                 " {source} ! queue name=audio_input_{index} leaky=downstream ! audioconvert ! audioresample \
-                 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! volume name=volume_{index} volume={volume} \
+                 ! audio/x-raw,format=F32LE,rate=48000,channels=2{voice_fx} ! volume name=volume_{index} volume={volume} \
                  ! level name=level_{index} interval=50000000 ! audio_mix."
             ));
         }
@@ -281,7 +298,20 @@ async fn run(
     let feeder_main = spawn_appsrc_feeder("midulive-appsrc-main", main_src, main_rx, stop_feeders.clone())?;
     let feeder_vert = spawn_appsrc_feeder("midulive-appsrc-vert", vert_src, vert_rx, stop_feeders.clone())?;
 
-    let mut outputs = Outputs::new(&pipeline, shared, &config.audio);
+    let replay = ReplayBuffer::new(DEFAULT_REPLAY_SECS);
+    if let Some(tee) = pipeline.by_name("video_encoded")
+        && let Some(pad) = tee.static_pad("sink")
+    {
+        let ring = replay.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            if let Some(gst::PadProbeData::Buffer(ref buf)) = info.data {
+                ring.push_video(pad.current_caps(), buf.as_ref());
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+
+    let mut outputs = Outputs::new(&pipeline, shared, &config.audio, replay);
     let result = async {
         pipeline.set_state(gst::State::Playing)?;
         let bus = pipeline.bus().context("falta el bus de GStreamer")?;
@@ -333,10 +363,11 @@ struct Outputs<'a> {
     last_sample: Instant,
     last_cpu_ticks: Option<u64>,
     audio: &'a AudioSettings,
+    replay: ReplayBuffer,
 }
 
 impl<'a> Outputs<'a> {
-    fn new(pipeline: &'a gst::Pipeline, shared: &'a Shared, audio: &'a AudioSettings) -> Self {
+    fn new(pipeline: &'a gst::Pipeline, shared: &'a Shared, audio: &'a AudioSettings, replay: ReplayBuffer) -> Self {
         Self {
             pipeline,
             shared,
@@ -346,6 +377,7 @@ impl<'a> Outputs<'a> {
             last_sample: Instant::now(),
             last_cpu_ticks: read_proc_cpu_ticks(),
             audio,
+            replay,
         }
     }
 
@@ -406,6 +438,14 @@ impl<'a> Outputs<'a> {
                         stats.record_error = None;
                     }
                     Err(error) => stats.record_error = Some(error.to_string()),
+                }
+            }
+            Control::SaveReplay(path) => {
+                if let Err(err) = self.replay.save_mp4(&path) {
+                    log::warn!("Replay buffer: {err:#}");
+                    self.shared.stats.lock().record_error = Some(format!("{err:#}"));
+                } else {
+                    log::info!("Replay guardado en {}", path.display());
                 }
             }
             Control::StopDestination(id) => self.stop_destination(id),

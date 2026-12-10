@@ -683,6 +683,7 @@ impl Importer<'_> {
             match filter["id"].as_str().unwrap_or("") {
                 "color_filter_v2" => opacity *= f32_of(&filter["settings"]["opacity"]).unwrap_or(1.0),
                 "color_filter" => opacity *= f32_of(&filter["settings"]["opacity"]).unwrap_or(100.0) / 100.0,
+                "chroma_key_filter" | "chroma_key_filter_v2" => {}
                 _ => unsupported.push(filter["name"].as_str().unwrap_or("?").to_string()),
             }
         }

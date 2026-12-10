@@ -14,10 +14,12 @@ use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Sw
 use parking_lot::Mutex;
 
 use super::core::{EncoderChannels, FrameHealth, Shared};
+use super::filters::PreparedFilters;
 use super::sources::{SourceFrame, SourceManager};
+use super::transitions;
 use crate::config::{
-    Canvas, ChatHighlight, ChatMessage, Config, Countdown, Scene, SourceKind, TransitionKind,
-    TwitchAlert, contain,
+    Canvas, ChatHighlight, ChatMessage, Config, Countdown, Effects, Scene, SourceKind,
+    TransitionKind, TwitchAlert, contain,
 };
 use crate::linux::PREVIEW_SIZE;
 
@@ -295,7 +297,7 @@ fn run_loop(
             if let (Some(f), Some(alpha)) = (&fade, fade_alpha)
                 && let Some(prev) = &f.from_main
             {
-                apply_transition(&mut main_buf, prev, f.kind, alpha);
+                transitions::apply(&mut main_buf, prev, out_w, out_h, f.kind, alpha);
             }
             last_main_buf = Some(main_buf.clone());
 
@@ -343,7 +345,7 @@ fn run_loop(
             if let (Some(f), Some(alpha)) = (&fade, fade_alpha)
                 && let Some(prev) = &f.from_vertical
             {
-                apply_transition(&mut vert_buf, prev, f.kind, alpha);
+                transitions::apply(&mut vert_buf, prev, vout_w, vout_h, f.kind, alpha);
             }
             last_vert_buf = Some(vert_buf.clone());
 
@@ -387,41 +389,6 @@ fn run_loop(
     }
 
     sources.shutdown();
-}
-
-fn apply_transition(dst: &mut [u8], prev: &[u8], kind: TransitionKind, progress: f32) {
-    if dst.len() != prev.len() {
-        return;
-    }
-    match kind {
-        TransitionKind::Cut => {}
-        TransitionKind::Fade => {
-            let a = (progress * 255.0).round() as u32;
-            let inv = 255 - a;
-            for (d, &p) in dst.iter_mut().zip(prev.iter()) {
-                *d = ((*d as u32 * a + p as u32 * inv) / 255) as u8;
-            }
-        }
-        TransitionKind::FadeToBlack => {
-            if progress < 0.5 {
-                let k = ((1.0 - progress * 2.0) * 255.0).round() as u32;
-                for (d, p) in dst.chunks_exact_mut(4).zip(prev.chunks_exact(4)) {
-                    d[0] = ((p[0] as u32 * k) / 255) as u8;
-                    d[1] = ((p[1] as u32 * k) / 255) as u8;
-                    d[2] = ((p[2] as u32 * k) / 255) as u8;
-                    d[3] = 255;
-                }
-            } else {
-                let k = (((progress - 0.5) * 2.0) * 255.0).round() as u32;
-                for d in dst.chunks_exact_mut(4) {
-                    d[0] = ((d[0] as u32 * k) / 255) as u8;
-                    d[1] = ((d[1] as u32 * k) / 255) as u8;
-                    d[2] = ((d[2] as u32 * k) / 255) as u8;
-                    d[3] = 255;
-                }
-            }
-        }
-    }
 }
 
 fn downscale_bgra(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
@@ -491,7 +458,8 @@ fn compose_canvas(
                     let lines = vec![(format!("{}: {}", hi.name, hi.text), hi.color)];
                     let bg = hi.background.unwrap_or(0x16181F);
                     let card = overlays.render_card(&lines, 24.0, bg, 220);
-                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity);
+                    let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
+                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx);
                 }
                 continue;
             }
@@ -508,7 +476,8 @@ fn compose_canvas(
                     .collect();
                 if !recent.is_empty() {
                     let card = overlays.render_card(&recent, feed.size, 0x101218, 195);
-                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity);
+                    let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
+                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx);
                 }
                 continue;
             }
@@ -519,7 +488,8 @@ fn compose_canvas(
                         lines.push((alert.text.clone(), 0xE6E8EE));
                     }
                     let card = overlays.render_card(&lines, 26.0, 0x5B2ECC, 230);
-                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity);
+                    let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
+                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx);
                 }
                 continue;
             }
@@ -556,13 +526,17 @@ fn compose_canvas(
             let (fitted, _) = contain(rect, crop.visible(native));
             (fitted, crop.uv(native))
         };
-        blit_bgra(&mut canvas, out_w, out_h, &frame, dst_rect, uv, opacity);
+        let fx = PreparedFilters::from_effects(&source.effects, scale_x.min(scale_y));
+        blit_bgra(&mut canvas, out_w, out_h, &frame, dst_rect, uv, opacity, &fx);
     }
 
     canvas
 }
 
-/// Copia y mezcla (alpha blend) una región recortada de `src` sobre `dst` en BGRA.
+/// Copia y mezcla (alpha blend) una región recortada de `src` sobre `dst` en BGRA,
+/// aplicando filtros de `PreparedFilters` (chroma key, máscara SDF y borde) con
+/// ruta rápida `copy_from_slice` cuando la capa es opaca 1:1 y sin filtros.
+#[allow(clippy::too_many_arguments)]
 fn blit_bgra(
     dst: &mut [u8],
     dst_w: u32,
@@ -571,6 +545,7 @@ fn blit_bgra(
     rect: (f32, f32, f32, f32),
     uv: [f32; 4],
     opacity: f32,
+    filters: &PreparedFilters,
 ) {
     let (rx, ry, rw, rh) = rect;
     if rw < 1.0 || rh < 1.0 || src.width == 0 || src.height == 0 {
@@ -593,6 +568,7 @@ fn blit_bgra(
     let max_sy = src.height - 1;
     let op_u32 = (opacity * 255.0).round() as u32;
     let opaque_layer = op_u32 >= 255;
+    let no_filters = filters.is_identity();
 
     let span_w = (x1 - x0) as usize;
     let mut sx_table = Vec::with_capacity(span_w);
@@ -604,8 +580,8 @@ fn blit_bgra(
     let src_stride = (src.width as usize) * 4;
     let dst_stride = (dst_w as usize) * 4;
 
-    // Ruta rápida 1:1 opaca (sin escalado horizontal ni recorte parcial): copia directa por fila.
-    let unit_scale = (du - 1.0).abs() < 1e-4 && (dv - 1.0).abs() < 1e-4 && opaque_layer;
+    // Ruta rápida 1:1 opaca sin filtros: copia directa por fila.
+    let unit_scale = no_filters && (du - 1.0).abs() < 1e-4 && (dv - 1.0).abs() < 1e-4 && opaque_layer;
     let start_sx_off = sx_table[0];
     let fast_row_copy = unit_scale
         && start_sx_off + span_w * 4 <= src_stride
@@ -624,23 +600,47 @@ fn blit_bgra(
             continue;
         }
 
+        let ly = (dy as f32 + 0.5) - ry;
         for (i, &sx_off) in sx_table.iter().enumerate() {
             let d = i * 4;
-            let sa = src_row[sx_off + 3] as u32;
+            let (mut sb, mut sg, mut sr, mut sa) = (
+                src_row[sx_off],
+                src_row[sx_off + 1],
+                src_row[sx_off + 2],
+                src_row[sx_off + 3],
+            );
+            if !no_filters {
+                let lx = ((x0 + i as i32) as f32 + 0.5) - rx;
+                let (mask_cov, is_border) = filters.eval_mask(lx, ly, rw, rh);
+                if mask_cov == 0 {
+                    continue;
+                }
+                if is_border {
+                    sb = filters.border_b;
+                    sg = filters.border_g;
+                    sr = filters.border_r;
+                    sa = mask_cov;
+                } else {
+                    if let Some(chroma) = &filters.chroma {
+                        (sb, sg, sr, sa) = chroma.apply(sb, sg, sr, sa);
+                    }
+                    sa = ((sa as u32 * mask_cov as u32) / 255) as u8;
+                }
+            }
             if sa == 0 {
                 continue;
             }
-            let a = if opaque_layer { sa } else { (sa * op_u32) / 255 };
+            let a = if opaque_layer { sa as u32 } else { (sa as u32 * op_u32) / 255 };
             if a >= 255 {
-                dst_row[d] = src_row[sx_off];
-                dst_row[d + 1] = src_row[sx_off + 1];
-                dst_row[d + 2] = src_row[sx_off + 2];
+                dst_row[d] = sb;
+                dst_row[d + 1] = sg;
+                dst_row[d + 2] = sr;
                 dst_row[d + 3] = 255;
             } else if a > 0 {
                 let inv = 255 - a;
-                dst_row[d] = ((src_row[sx_off] as u32 * a + dst_row[d] as u32 * inv) / 255) as u8;
-                dst_row[d + 1] = ((src_row[sx_off + 1] as u32 * a + dst_row[d + 1] as u32 * inv) / 255) as u8;
-                dst_row[d + 2] = ((src_row[sx_off + 2] as u32 * a + dst_row[d + 2] as u32 * inv) / 255) as u8;
+                dst_row[d] = ((sb as u32 * a + dst_row[d] as u32 * inv) / 255) as u8;
+                dst_row[d + 1] = ((sg as u32 * a + dst_row[d + 1] as u32 * inv) / 255) as u8;
+                dst_row[d + 2] = ((sr as u32 * a + dst_row[d + 2] as u32 * inv) / 255) as u8;
                 dst_row[d + 3] = 255;
             }
         }
@@ -657,27 +657,14 @@ mod tests {
         for px in canvas.chunks_exact_mut(4) {
             px[3] = 255;
         }
+        let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
         let red = SourceFrame { width: 1, height: 1, bgra: vec![0, 0, 255, 255] };
-        blit_bgra(&mut canvas, 4, 4, &red, (0.0, 0.0, 4.0, 4.0), [0.0, 0.0, 1.0, 1.0], 1.0);
+        blit_bgra(&mut canvas, 4, 4, &red, (0.0, 0.0, 4.0, 4.0), [0.0, 0.0, 1.0, 1.0], 1.0, &no_fx);
         assert_eq!(&canvas[0..4], &[0, 0, 255, 255]);
 
         let blue_half = SourceFrame { width: 1, height: 1, bgra: vec![255, 0, 0, 255] };
-        blit_bgra(&mut canvas, 4, 4, &blue_half, (0.0, 0.0, 2.0, 2.0), [0.0, 0.0, 1.0, 1.0], 0.5);
+        blit_bgra(&mut canvas, 4, 4, &blue_half, (0.0, 0.0, 2.0, 2.0), [0.0, 0.0, 1.0, 1.0], 0.5, &no_fx);
         assert!(canvas[0] > 100 && canvas[2] > 100);
         assert_eq!(&canvas[8..12], &[0, 0, 255, 255]);
-    }
-
-    #[test]
-    fn fade_blends_between_previous_and_next_scene() {
-        let mut next = vec![200u8; 8];
-        let prev = vec![0u8; 8];
-        apply_transition(&mut next, &prev, TransitionKind::Fade, 0.5);
-        assert!(next.iter().all(|&b| (98..=102).contains(&b)));
-
-        let mut mid = vec![200, 200, 200, 255];
-        let prev_px = vec![100, 100, 100, 255];
-        apply_transition(&mut mid, &prev_px, TransitionKind::FadeToBlack, 0.5);
-        assert_eq!(&mid[0..3], &[0, 0, 0]);
-        assert_eq!(mid[3], 255);
     }
 }

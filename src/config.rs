@@ -449,16 +449,28 @@ pub enum TransitionKind {
     Fade,
     /// La escena saliente se funde a negro y la entrante aparece desde negro.
     FadeToBlack,
+    /// Deslizamiento horizontal suave.
+    Slide,
+    /// Barrido limpio de izquierda a derecha.
+    Swipe,
 }
 
 impl TransitionKind {
-    pub const ALL: [TransitionKind; 3] = [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::FadeToBlack];
+    pub const ALL: [TransitionKind; 5] = [
+        TransitionKind::Cut,
+        TransitionKind::Fade,
+        TransitionKind::FadeToBlack,
+        TransitionKind::Slide,
+        TransitionKind::Swipe,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             TransitionKind::Cut => tr("Corte", "Cut"),
             TransitionKind::Fade => tr("Fundido", "Fade"),
             TransitionKind::FadeToBlack => tr("Fundido a negro", "Fade to black"),
+            TransitionKind::Slide => tr("Deslizar", "Slide"),
+            TransitionKind::Swipe => tr("Barrido", "Swipe"),
         }
     }
 }
@@ -926,8 +938,28 @@ impl Mask {
     }
 }
 
+/// Configuración de fondo croma (Chroma Key en YCbCr).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChromaKey {
+    /// Color clave en 0xRRGGBB (verde estudio por defecto: #00FF00).
+    pub key_rgb: u32,
+    /// Umbral de similitud en el plano CbCr (0.05..0.6).
+    pub similarity: f32,
+    /// Suavizado del borde (0.01..0.3).
+    pub smoothness: f32,
+    /// Supresión de derrame del color clave (0.0..0.5).
+    pub spill: f32,
+}
+
+impl Default for ChromaKey {
+    fn default() -> Self {
+        Self { key_rgb: 0x00FF00, similarity: 0.25, smoothness: 0.08, spill: 0.12 }
+    }
+}
+
 /// Efectos de las fuentes con imagen: quitar el fondo (cámara), máscara,
-/// borde y sombra. Se aplican en la GPU al componer.
+/// borde, sombra y croma. Se aplican al componer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Effects {
@@ -942,6 +974,9 @@ pub struct Effects {
     pub border_width: f32,
     pub border_rgb: u32,
     pub shadow: bool,
+    /// Fondo croma opcional (compatible con OBS `chroma_key_filter`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma_key: Option<ChromaKey>,
 }
 
 impl Default for Effects {
@@ -954,6 +989,7 @@ impl Default for Effects {
             border_width: 0.0,
             border_rgb: 0xFFFFFF,
             shadow: false,
+            chroma_key: None,
         }
     }
 }
