@@ -89,16 +89,23 @@ fn run_browser(
     let height = spec.height.clamp(64, 2160);
 
     let mut child = Command::new(&bin)
+        .env("XDG_CONFIG_HOME", profile_dir.path())
+        .env("XDG_CACHE_HOME", profile_dir.path())
         .args([
             "--headless=new",
+            "--ozone-platform=headless",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-crash-reporter",
+            "--disable-dev-shm-usage",
+            "--disable-gpu-sandbox",
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows",
             "--disable-renderer-backgrounding",
             "--autoplay-policy=no-user-gesture-required",
             "--hide-scrollbars",
             "--mute-audio",
+            "--remote-debugging-address=127.0.0.1",
             &format!("--remote-debugging-port={port}"),
             &format!("--window-size={width},{height}"),
             &format!("--user-data-dir={}", profile_dir.path().display()),

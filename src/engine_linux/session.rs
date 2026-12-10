@@ -187,10 +187,10 @@ fn build_output_pipeline(config: &Config, allow_mic: bool, allow_system: bool) -
              ! tee name=audio_encoded allow-not-linked=true"
         ));
         for (index, (source, volume, is_mic)) in audio.iter().enumerate() {
-            // Cadena de voz nativa (compresor suave + limitador) sobre el micrófono.
+            // Cadena de voz nativa (compresor soft-knee 3:1 + limitador hard-knee) sobre el micrófono.
             let voice_fx = if *is_mic && has_dyn {
-                " ! audiodynamic characteristics=soft-clipping mode=compressor threshold=0.25 ratio=3.0 \
-                  ! audiodynamic characteristics=hard-clipping mode=limiter threshold=0.92"
+                " ! audiodynamic characteristics=soft-knee mode=compressor threshold=0.25 ratio=0.35 \
+                  ! audiodynamic characteristics=hard-knee mode=compressor threshold=0.92 ratio=0.05"
             } else {
                 ""
             };
