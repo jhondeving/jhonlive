@@ -585,9 +585,10 @@ impl<'a> Outputs<'a> {
         }
         if let Some(ticks) = read_proc_cpu_ticks() {
             if let Some(prev) = self.last_cpu_ticks.replace(ticks) {
-                // Linux USER_HZ es 100 ticks/segundo en x86_64/arm64.
+                // Linux USER_HZ es 100 ticks/segundo; normalizado al total de hilos (0..100 % real).
                 let delta_secs = ticks.saturating_sub(prev) as f32 / 100.0;
-                stats.cpu_percent = ((delta_secs / elapsed) * 100.0).clamp(0.0, 999.0);
+                let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f32;
+                stats.cpu_percent = (((delta_secs / elapsed) * 100.0) / cpus).clamp(0.0, 100.0);
             }
         }
         if let Some((_, temp, branch)) = &self.record {

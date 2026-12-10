@@ -301,7 +301,7 @@ fn run_loop(
 
     while !stop.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
-        let (scenes, scene, canvas_w, canvas_h, target_fps) = {
+        let (scenes, scene, canvas_w, canvas_h, target_fps, eco_preview) = {
             let cfg = config.lock();
             (
                 cfg.scenes.clone(),
@@ -309,6 +309,7 @@ fn run_loop(
                 cfg.video.width.max(1) as f32,
                 cfg.video.height.max(1) as f32,
                 cfg.video.fps.clamp(15, 60),
+                cfg.video.eco_preview,
             )
         };
 
@@ -559,7 +560,13 @@ fn run_loop(
             fps_window = Instant::now();
         }
 
-        let frame_budget = Duration::from_secs_f64(1.0 / f64::from(target_fps));
+        // En reposo (sin grabar ni emitir), el modo ahorro limita la preview a 30 fps.
+        let effective_fps = if !has_output && eco_preview && target_fps > 30 {
+            30
+        } else {
+            target_fps
+        };
+        let frame_budget = Duration::from_secs_f64(1.0 / f64::from(effective_fps));
         if let Some(remaining) = frame_budget.checked_sub(tick_start.elapsed()) {
             std::thread::sleep(remaining);
         }

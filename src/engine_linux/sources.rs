@@ -567,8 +567,16 @@ async fn run_pipewire(id: u64, kind: CaptureSource, slot: &Arc<SourceSlot>) -> R
                 ! videoconvert n-threads=0 ! video/x-raw,format=BGRA \
                 ! appsink name=sink max-buffers=1 drop=true sync=false wait-on-eos=false";
 
-            let pipeline = build_pw_pipeline(dmabuf_desc, true, fd.as_raw_fd(), node, slot.clone())
-                .or_else(|_| build_pw_pipeline(shm_desc, false, fd.as_raw_fd(), node, slot.clone()))?;
+            let (pipeline, mode_label) = match build_pw_pipeline(dmabuf_desc, true, fd.as_raw_fd(), node, slot.clone()) {
+                Ok(p) => (p, "DMA-BUF (GPU)"),
+                Err(_) => (build_pw_pipeline(shm_desc, false, fd.as_raw_fd(), node, slot.clone())?, "SHM (CPU)"),
+            };
+            let kind_label = match kind {
+                CaptureSource::Monitor => "pantalla",
+                CaptureSource::Window => "ventana",
+                CaptureSource::Any => "pantalla/ventana",
+            };
+            log::info!("PipeWire fuente {id} ({kind_label}): iniciada en modo {mode_label}");
 
             let bus = pipeline.bus().context("falta bus de GStreamer")?;
             let mut messages = bus.stream();
