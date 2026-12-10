@@ -220,6 +220,7 @@ fn drive_cdp(
     if stop.load(Ordering::Relaxed) {
         return Ok(());
     }
+    log::info!("Fuente Navegador conectada a CDP 127.0.0.1:{port} ({url})");
     let mut ws = CdpSocket::connect(port, &ws_path)?;
     let mut next_id = 1u64;
     let mut send_cmd = |ws: &mut CdpSocket, method: &str, params: serde_json::Value| -> Result<()> {
@@ -251,7 +252,6 @@ fn drive_cdp(
         let script = css_injection_script(css);
         send_cmd(&mut ws, "Page.addScriptToEvaluateOnNewDocument", serde_json::json!({ "source": script }))?;
     }
-    send_cmd(&mut ws, "Page.navigate", serde_json::json!({ "url": url }))?;
     send_cmd(
         &mut ws,
         "Page.startScreencast",
@@ -262,6 +262,7 @@ fn drive_cdp(
             "everyNthFrame": 2
         }),
     )?;
+    send_cmd(&mut ws, "Page.navigate", serde_json::json!({ "url": url }))?;
 
     while !stop.load(Ordering::Relaxed) {
         let Some(text) = ws.read_text_timeout()? else { continue };
@@ -337,52 +338,92 @@ impl CdpSocket {
     }
 
     fn read_text_timeout(&mut self) -> Result<Option<String>> {
-        let mut header = [0u8; 2];
-        match self.reader.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                return Ok(None);
+        let mut message = Vec::new();
+        let mut is_text = false;
+        loop {
+            let mut header = [0u8; 2];
+            // Timeout corto solo al esperar el inicio de un mensaje nuevo.
+            let wait = if message.is_empty() { Duration::from_millis(100) } else { Duration::from_secs(5) };
+            let _ = self.reader.get_ref().set_read_timeout(Some(wait));
+            match self.reader.read_exact(&mut header) {
+                Ok(()) => {}
+                Err(e)
+                    if message.is_empty()
+                        && matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => return Err(e.into()),
-        }
-        let opcode = header[0] & 0x0F;
-        let masked = (header[1] & 0x80) != 0;
-        let mut len = (header[1] & 0x7F) as u64;
-        if len == 126 {
-            let mut ext = [0u8; 2];
-            self.reader.read_exact(&mut ext)?;
-            len = u16::from_be_bytes(ext) as u64;
-        } else if len == 127 {
-            let mut ext = [0u8; 8];
-            self.reader.read_exact(&mut ext)?;
-            len = u64::from_be_bytes(ext);
-        }
-        let mask = if masked {
-            let mut m = [0u8; 4];
-            self.reader.read_exact(&mut m)?;
-            Some(m)
-        } else {
-            None
-        };
-        let mut payload = vec![0u8; len as usize];
-        self.reader.read_exact(&mut payload)?;
-        if let Some(m) = mask {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= m[i & 3];
+
+            let _ = self.reader.get_ref().set_read_timeout(Some(Duration::from_secs(5)));
+            let fin = (header[0] & 0x80) != 0;
+            let opcode = header[0] & 0x0F;
+            let masked = (header[1] & 0x80) != 0;
+            let mut len = (header[1] & 0x7F) as u64;
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                self.reader.read_exact(&mut ext)?;
+                len = u16::from_be_bytes(ext) as u64;
+            } else if len == 127 {
+                let mut ext = [0u8; 8];
+                self.reader.read_exact(&mut ext)?;
+                len = u64::from_be_bytes(ext);
             }
-        }
-        match opcode {
-            0x01 => Ok(Some(String::from_utf8_lossy(&payload).into_owned())),
-            0x08 => bail!("conexión CDP cerrada por Chromium"),
-            _ => Ok(None),
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                self.reader.read_exact(&mut m)?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut payload = vec![0u8; len as usize];
+            self.reader.read_exact(&mut payload)?;
+            if let Some(m) = mask {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i & 3];
+                }
+            }
+
+            match opcode {
+                0x01 => {
+                    is_text = true;
+                    message.extend_from_slice(&payload);
+                    if fin {
+                        return Ok(Some(String::from_utf8_lossy(&message).into_owned()));
+                    }
+                }
+                0x00 if is_text => {
+                    message.extend_from_slice(&payload);
+                    if fin {
+                        return Ok(Some(String::from_utf8_lossy(&message).into_owned()));
+                    }
+                }
+                0x08 => bail!("conexión CDP cerrada por Chromium"),
+                0x09 => {
+                    // Responder Pong a Ping de control sin interrumpir un mensaje fragmentado.
+                    let pong = encode_ws_frame(0x8A, &payload);
+                    let _ = self.reader.get_mut().write_all(&pong);
+                    let _ = self.reader.get_mut().flush();
+                }
+                _ => {
+                    if message.is_empty() && fin {
+                        return Ok(None);
+                    }
+                }
+            }
         }
     }
 }
 
 fn encode_ws_text_frame(payload: &[u8]) -> Vec<u8> {
+    encode_ws_frame(0x81, payload)
+}
+
+fn encode_ws_frame(first_byte: u8, payload: &[u8]) -> Vec<u8> {
     let mask = [0x12u8, 0x34, 0x56, 0x78];
     let mut out = Vec::with_capacity(payload.len() + 14);
-    out.push(0x81); // FIN + Text
+    out.push(first_byte);
     let len = payload.len();
     if len < 126 {
         out.push(0x80 | (len as u8));
