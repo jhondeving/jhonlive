@@ -64,6 +64,55 @@ cargo run --release
 
 Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: see [Development](docs/DEVELOPMENT.md#platform-credentials).
 
+### Linux (Wayland)
+
+On Linux, `cargo run --locked` opens the shared Midulive desktop interface.
+Add a screen or window source, then choose what to share in the desktop dialog.
+Set up one RTMP/RTMPS destination under **Settings → Stream** and the recording
+folder under **Settings → Recording**. The streaming and recording controls can
+run together, using the same capture and H.264 encoder. Use `--simple-ui` to
+open the previous Linux control window.
+
+Install PipeWire, its PulseAudio
+compatibility service, the desktop portal backend for your compositor, and
+GStreamer development files. Screen capture requires a portal that supplies
+linear AR24 or XR24 DMA-BUF frames, plus EGL and GStreamer's OpenGL elements
+to import them.
+The runtime also needs the PipeWire, PulseAudio, Good, Bad, Ugly and libav
+GStreamer plugins.
+
+Recording and streaming use H.264 hardware encoding via GStreamer's VA-API
+plugin when the driver accepts the selected video settings, with x264 as a
+fallback. Select the software H.264 encoder to force x264. Changes to capture
+and encoder settings apply when starting a new capture session.
+
+The command-line workflow is also available:
+
+```bash
+cargo build --locked
+./target/debug/midulive --record grabacion.mp4
+
+# Bash: enter the stream key without putting it in the command history.
+read -rs -p 'Stream key: ' MIDULIVE_STREAM_KEY
+MIDULIVE_STREAM_KEY="$MIDULIVE_STREAM_KEY" ./target/debug/midulive --stream rtmps://live.twitch.tv:443/app
+unset MIDULIVE_STREAM_KEY
+```
+
+Confirm the source in the desktop dialog. Use the corresponding stop control
+in the window or **Ctrl+C** in the terminal to finish the output. `--no-mic` disables the
+microphone; system audio is controlled separately in Settings. An existing MP4
+will not be overwritten. GStreamer debug logs can contain the stream key, so
+avoid enabling or sharing them when publishing with real credentials.
+The window also supports **Ctrl+Shift+R** for recording and **Ctrl+Shift+S** for streaming.
+
+Linux supports one screen or window source and one streaming destination,
+plus an MP4 recording. Scene composition, camera and browser sources,
+simultaneous streaming destinations, OAuth, chat, and vertical video are
+still macOS features.
+
+Use `./target/debug/midulive --import-obs --dry-run [--obs-dir <path>]` for
+a read-only OBS import preview; it does not inspect media files or detect devices.
+
 ## Thanks
 
 To [OBS Studio](https://obsproject.com) and everyone who has built it over the years. For more than a decade they have made live streaming free and open for everyone, and their work is the bar every streaming app is measured against. Midulive is an independent project that shares no code with OBS Studio, but it owes a lot to the path they opened. Thank you.

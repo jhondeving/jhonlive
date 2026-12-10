@@ -1,4 +1,5 @@
-//! Registro de la app: stderr y `~/Library/Logs/Midulive/midulive.log`.
+//! Registro de la app: stderr y un archivo por plataforma
+//! (`~/Library/Logs/Midulive` en macOS, `$XDG_STATE_HOME/midulive` en Linux).
 //!
 //! Abierta desde el Finder, la app no tiene terminal: sin el archivo, una
 //! reconexión, un fallo del codificador o un pánico (que en release cierra la
@@ -61,7 +62,21 @@ fn log_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("MIDULIVE_LOG_DIR") {
         return Some(PathBuf::from(dir));
     }
+    default_log_dir()
+}
+
+#[cfg(target_os = "macos")]
+fn default_log_dir() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join("Library/Logs/Midulive"))
+}
+
+#[cfg(target_os = "linux")]
+fn default_log_dir() -> Option<PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| Some(dirs::home_dir()?.join(".local/state")))?;
+    Some(state.join("midulive"))
 }
 
 /// Ruta del registro, si se pudo abrir.
@@ -119,6 +134,7 @@ pub fn init() {
             let spawned = std::thread::Builder::new()
                 .name("midulive-log".into())
                 .spawn(move || {
+                    #[cfg(target_os = "macos")]
                     platform::process::set_thread_qos(platform::process::ThreadQos::Utility);
                     writer(rx, file)
                 });

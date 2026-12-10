@@ -3,17 +3,26 @@ name = "midulive-platform"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "Capa segura sobre los frameworks de macOS que usa Midulive (todo el FFI `unsafe` vive aquí)."
+description = "Capa segura sobre las APIs del sistema que usa Midulive (todo el FFI `unsafe` vive aquí)."
 publish = false
 
 [lib]
 name = "platform"
 
 [dependencies]
+log = "0.4.35"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = "0.25"
+gstreamer-allocators = "0.25"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = "3.27.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
 libc = "0.2.191"
-log = "0.4.35"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-audio-toolbox = "0.3"

@@ -53,8 +53,10 @@ pub trait Machine {
 }
 
 /// El equipo real.
+#[cfg(target_os = "macos")]
 pub struct System;
 
+#[cfg(target_os = "macos")]
 impl Machine for System {
     fn displays(&self) -> Vec<ObsDisplay> {
         system_displays()
@@ -85,6 +87,7 @@ impl Machine for System {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn system_displays() -> Vec<ObsDisplay> {
     use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
 
@@ -100,6 +103,37 @@ fn system_displays() -> Vec<ObsDisplay> {
             ObsDisplay { id, uuid, pixels }
         })
         .collect()
+}
+
+/// La vista previa de Linux sólo usa los datos de los archivos de OBS.
+#[cfg(target_os = "linux")]
+struct PreviewMachine;
+
+#[cfg(target_os = "linux")]
+impl Machine for PreviewMachine {
+    fn displays(&self) -> Vec<ObsDisplay> {
+        Vec::new()
+    }
+
+    fn microphones(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn cameras(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn image_size(&self, _path: &str) -> Option<(f32, f32)> {
+        None
+    }
+
+    fn video_size(&self, _path: &str) -> Option<(f32, f32)> {
+        None
+    }
+
+    fn countdown_size(&self, _countdown: &Countdown) -> Option<(f32, f32)> {
+        None
+    }
 }
 
 /// Carpeta de configuración de OBS.
@@ -324,7 +358,7 @@ fn platform_for(hint: &str, server: &str) -> Platform {
 /// Algunos paneles dan la URL sin la aplicación RTMP (p. ej. Kick): se completa
 /// con la predeterminada de la plataforma cuando apunta al mismo servidor.
 fn normalize_server(platform: Platform, server: &str) -> String {
-    use crate::engine::rtmp::parse_url;
+    use crate::rtmp_url::parse_url;
     let server = server.trim();
     let default = platform.default_server();
     if let (Ok(given), Ok(known)) = (parse_url(server), parse_url(default))
@@ -673,8 +707,20 @@ impl Importer<'_> {
         let unsupported = |what: &str| Mapped::Unsupported(format!("«{name}» ({what})"));
         let visual = |kind, native, crop_factor, opacity| Mapped::Visual { kind, native, crop_factor, opacity };
         match id {
-            "coreaudio_input_capture" => Mapped::Mic,
-            "coreaudio_output_capture" | "sck_audio_capture" => Mapped::SystemAudio,
+            "coreaudio_input_capture" | "pulse_input_capture" => Mapped::Mic,
+            "coreaudio_output_capture" | "sck_audio_capture" | "pulse_output_capture" => Mapped::SystemAudio,
+            "pipewire-screen-capture-source" | "xshm_input" => {
+                let show_cursor = s["ShowCursor"].as_bool().or_else(|| s["show_cursor"].as_bool()).unwrap_or(true);
+                let opacity = self.opacity(source);
+                let kind = SourceKind::Display { display_id: 0, show_cursor, uuid: None };
+                visual(kind, None, (1.0, 1.0), opacity)
+            }
+            "pipewire-window-capture-source" | "xcomposite_input" => {
+                let title = s["window_name"].as_str().unwrap_or("").to_string();
+                self.note(format!("«{name}»: captura de ventana importada; vuelve a elegir la ventana en el portal"));
+                let opacity = self.opacity(source);
+                visual(SourceKind::Window { window_id: 0, title }, None, (1.0, 1.0), opacity)
+            }
             "screen_capture" | "display_capture" | "window_capture" => {
                 let show_cursor = s["show_cursor"].as_bool().unwrap_or(true);
                 let kind = if id == "window_capture" { 1 } else if id == "display_capture" { 0 } else { s["type"].as_u64().unwrap_or(0) };
@@ -699,6 +745,14 @@ impl Importer<'_> {
                     }
                     _ => unsupported("captura de aplicación"),
                 }
+            }
+            "v4l2_input" => {
+                let device_id = s["device_id"].as_str().unwrap_or("").to_string();
+                if !device_id.is_empty() && !self.machine.cameras().contains(&device_id) {
+                    self.note(format!("«{name}»: la cámara {device_id} no está conectada ahora"));
+                }
+                let opacity = self.opacity(source);
+                visual(SourceKind::Camera { device_id }, Some((1920.0, 1080.0)), (1.0, 1.0), opacity)
             }
             "macos-avcapture" | "macos-avcapture-fast" | "av_capture_input" | "av_capture_input_v2" => {
                 let device_id = s["device"].as_str().unwrap_or("").to_string();
@@ -1108,6 +1162,11 @@ pub fn cli(args: &[String]) -> i32 {
     let value_of = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let dir = value_of("--obs-dir").map(PathBuf::from).unwrap_or_else(default_dir);
     let dry_run = args.iter().any(|a| a == "--dry-run");
+    #[cfg(target_os = "linux")]
+    if !dry_run {
+        eprintln!("En Linux usa --import-obs --dry-run para generar el informe sin guardar cambios.");
+        return 1;
+    }
     if !dry_run && !args.iter().any(|a| a == "--force") && app_running() {
         eprintln!(
             "Midulive está abierto: ciérralo antes de importar (al salir guarda su configuración y \
@@ -1116,14 +1175,21 @@ pub fn cli(args: &[String]) -> i32 {
         return 1;
     }
     let path = Config::path();
+    #[cfg(target_os = "macos")]
     let base = if path.is_file() { Config::load() } else { Config::default() };
-    let result = match import(&dir, &base, &System) {
+    #[cfg(target_os = "macos")]
+    let machine = System;
+    #[cfg(target_os = "linux")]
+    let (base, machine) = (Config::default(), PreviewMachine);
+    let result = match import(&dir, &base, &machine) {
         Ok(result) => result,
         Err(e) => {
             eprintln!("No se pudo importar desde OBS: {e:#}");
             return 1;
         }
     };
+    #[cfg(target_os = "linux")]
+    println!("Vista previa con los valores predeterminados de Midulive, sin detectar dispositivos ni verificar archivos multimedia.\n");
     print_report(&result);
     if dry_run {
         println!("\n(--dry-run: no se ha guardado nada)");

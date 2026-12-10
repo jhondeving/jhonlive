@@ -8,14 +8,35 @@
 #[macro_use]
 mod i18n;
 mod config;
+#[cfg(target_os = "macos")]
 mod engine;
+#[cfg(target_os = "linux")]
+#[path = "engine_linux/mod.rs"]
+mod engine;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+mod linux_ui;
 mod logging;
 mod obs_import;
+mod rtmp_url;
+mod tls;
+#[cfg(target_os = "macos")]
 mod selftest;
 mod twitch;
 mod youtube;
 mod ui;
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+compile_error!("Midulive sólo admite macOS y Linux.");
+
+#[cfg(target_os = "linux")]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    std::process::exit(linux::cli(&args));
+}
+
+#[cfg(target_os = "macos")]
 fn main() {
     // WebKit (fuentes de navegador) usa en este proceso su propio asignador, cuyo
     // hilo de limpieza suspende periódicamente todos los hilos (también los de
@@ -59,6 +80,7 @@ fn main() {
 
 /// Reemplaza el proceso por el mismo ejecutable, con los mismos argumentos y
 /// `key=value` en el entorno. Sólo vuelve si no se pudo (y se sigue sin ella).
+#[cfg(target_os = "macos")]
 fn relaunch_with_env(key: &str, value: &str) {
     use std::os::unix::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else { return };

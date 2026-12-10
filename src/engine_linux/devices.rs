@@ -1,0 +1,82 @@
+use std::collections::HashMap;
+use std::process::Command;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+}
+
+pub struct DisplayInfo {
+    pub id: u32,
+    pub uuid: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct WindowInfo {
+    pub id: u32,
+    pub title: String,
+    pub app: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Default)]
+pub struct ShareableContent {
+    pub displays: Vec<DisplayInfo>,
+    pub windows: Vec<WindowInfo>,
+}
+
+pub fn list_shareable() -> ShareableContent { ShareableContent::default() }
+pub fn display_names() -> HashMap<u32, String> { HashMap::new() }
+pub fn main_display_id() -> u32 { 0 }
+pub fn list_cameras() -> Vec<DeviceInfo> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/video4linux") else { return Vec::new() };
+    let mut devices: Vec<DeviceInfo> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let file_name = entry.file_name().into_string().ok()?;
+            if !file_name.starts_with("video") {
+                return None;
+            }
+            let name = std::fs::read_to_string(entry.path().join("name"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| file_name.clone());
+            Some(DeviceInfo { id: format!("/dev/{file_name}"), name })
+        })
+        .collect();
+    devices.sort_by(|a, b| a.id.cmp(&b.id));
+    devices
+}
+pub fn screen_permission() -> bool { true }
+pub fn request_screen_permission() {}
+
+fn pactl(args: &[&str]) -> Option<String> {
+    let output = Command::new("pactl").args(args).output().ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub fn list_microphones() -> Vec<DeviceInfo> {
+    let Some(output) = pactl(&["--format=json", "list", "sources"]) else { return Vec::new() };
+    let Ok(sources) = serde_json::from_str::<Vec<serde_json::Value>>(&output) else { return Vec::new() };
+    sources.iter().filter_map(|source| {
+        let id = source["name"].as_str()?;
+        if id.ends_with(".monitor") {
+            return None;
+        }
+        let name = source["description"].as_str().unwrap_or(id);
+        Some(DeviceInfo { id: id.into(), name: name.into() })
+    }).collect()
+}
+
+pub fn default_microphone() -> Option<DeviceInfo> {
+    let id = pactl(&["get-default-source"])?;
+    list_microphones().into_iter().find(|device| device.id == id.trim())
+}
+
+pub fn name_from_unique_id(id: &str) -> Option<String> {
+    list_microphones().into_iter().find(|device| device.id == id).map(|device| device.name)
+}
