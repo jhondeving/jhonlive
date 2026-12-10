@@ -4056,15 +4056,17 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
         } else {
             item(Some(AppIcon::Radio.icon()), tr("Sin emisión", "Not streaming"), muted)
         })
-        .when(s.recording, |el| {
-            el.child(item(
+        .child(if s.recording {
+            item(
                 Some(AppIcon::Record.icon()),
                 steady(
                     format!("REC {} · {}", format_clock(s.record_secs), format_bytes(s.record_bytes)),
                     "REC 00:00:00 · 000.0 MB",
                 ),
                 palette::live(),
-            ))
+            )
+        } else {
+            item(Some(AppIcon::Record.icon()), tr("Sin grabar", "Not recording"), muted)
         })
         .when(s.frames_failed > 0, |el| {
             el.child(item(
@@ -4132,9 +4134,7 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
                 }),
             )
         })
-        .when(s.streaming, |el| {
-            el.child(item(Some(Icon::new(IconName::Network)), steady(format!("{} kbps", s.total_kbps), "00000 kbps"), muted))
-        })
+        .child(network_status(m, s, dropped_pct, muted))
         .child(fps_status(main, cx));
     #[cfg(target_os = "macos")]
     let status = status.child(super::gpu::status_item(main, cx));
@@ -4143,6 +4143,81 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
     status
         .child(item(Some(Icon::new(IconName::Cpu)), steady(format!("{:.1} %", s.cpu_percent), "000.0 %"), muted))
         .child(item(Some(Icon::new(IconName::MemoryStick)), steady(format!("{:.0} MB", s.mem_mb), "0000 MB"), muted))
+}
+
+/// Indicador real de señal de red y estado de transmisión:
+/// - Emitiendo: evalúa estado real de destinos (Live/Connecting/Reconnecting),
+///   bitrate real enviado (kbps) frente al objetivo y fotogramas perdidos.
+/// - En reposo (Linux): comprueba si hay interfaz de red activa en `/sys/class/net`.
+fn network_status(m: &MainView, s: &crate::engine::Stats, dropped_pct: f64, muted: Hsla) -> Stateful<Div> {
+    #[cfg(target_os = "linux")]
+    let online = s.net_online;
+    #[cfg(not(target_os = "linux"))]
+    let online = true;
+
+    let (dot_color, text_color, label, tooltip): (Hsla, Hsla, AnyElement, String) = if s.streaming {
+        let reconnecting = s.dests.iter().any(|d| matches!(d.state, Some(DestState::Reconnecting { .. })));
+        let connecting = s.dests.iter().any(|d| matches!(d.state, Some(DestState::Connecting)));
+        let target_kbps = m.config.output.video_bitrate_kbps.max(500);
+        let low_bitrate = s.stream_secs >= 5 && s.total_kbps < (target_kbps * 70 / 100);
+
+        let (dot, tip) = if !online || reconnecting || dropped_pct >= 5.0 {
+            (
+                palette::live(),
+                trf!(
+                    "Señal de red inestable · {} kbps (objetivo {} kbps)",
+                    "Unstable network signal · {} kbps (target {} kbps)",
+                    s.total_kbps,
+                    target_kbps
+                ),
+            )
+        } else if connecting || dropped_pct >= 1.0 || low_bitrate {
+            (
+                palette::warn(),
+                trf!(
+                    "Señal de red media / conectando · {} kbps (objetivo {} kbps)",
+                    "Fair network signal / connecting · {} kbps (target {} kbps)",
+                    s.total_kbps,
+                    target_kbps
+                ),
+            )
+        } else {
+            (
+                palette::ok(),
+                trf!(
+                    "Señal de red óptima · {} kbps reales",
+                    "Optimal network signal · {} kbps actual",
+                    s.total_kbps
+                ),
+            )
+        };
+        let kbps = steady(format!("{} kbps", s.total_kbps), "00000 kbps").into_any_element();
+        (dot, muted, kbps, tip)
+    } else if online {
+        (
+            palette::ok(),
+            muted,
+            tr("Red OK", "Net OK").into_any_element(),
+            tr("Interfaz de red activa · lista para emitir.", "Active network interface · ready to stream.").into(),
+        )
+    } else {
+        (
+            palette::live(),
+            palette::live(),
+            tr("Sin red", "Offline").into_any_element(),
+            tr("No se detecta ninguna interfaz de red activa.", "No active network interface detected.").into(),
+        )
+    };
+
+    h_flex()
+        .id("network-status")
+        .gap_1()
+        .items_center()
+        .text_color(text_color)
+        .child(div().size(px(7.)).rounded_full().bg(dot_color))
+        .child(Icon::new(IconName::Network).xsmall().text_color(text_color))
+        .child(label)
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
 }
 
 /// Fps de la barra de estado: los que da el render y, al hacer clic, un menú

@@ -64,6 +64,7 @@ pub struct Stats {
     pub record_error: Option<String>,
     pub cpu_percent: f32,
     pub mem_mb: f32,
+    pub net_online: bool,
     pub enhanced: Option<EnhancedState>,
     pub encoders: Vec<EncoderStatus>,
 }

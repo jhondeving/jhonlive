@@ -356,6 +356,7 @@ struct Outputs<'a> {
 
 impl<'a> Outputs<'a> {
     fn new(pipeline: &'a gst::Pipeline, shared: &'a Shared, audio: &'a AudioSettings, replay: ReplayBuffer) -> Self {
+        shared.stats.lock().net_online = read_net_online();
         Self {
             pipeline,
             shared,
@@ -569,6 +570,7 @@ impl<'a> Outputs<'a> {
         self.sync_stream_stats(elapsed);
 
         let mut stats = self.shared.stats.lock();
+        stats.net_online = read_net_online();
         if let Some(mem_mb) = read_proc_rss_mb() {
             stats.mem_mb = mem_mb;
         }
@@ -698,6 +700,28 @@ fn read_proc_cpu_ticks() -> Option<u64> {
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
     Some(utime.saturating_add(stime))
+}
+
+/// Comprueba si existe al menos una interfaz de red real en estado `up`
+/// leyendo `/sys/class/net/*/operstate` (sin tráfico ni pings artificiales).
+fn read_net_online() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == "lo"
+            || name.starts_with("docker")
+            || name.starts_with("br-")
+            || name.starts_with("veth")
+            || name.starts_with("virbr")
+        {
+            return false;
+        }
+        std::fs::read_to_string(entry.path().join("operstate"))
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("up"))
+    })
 }
 
 struct Branch {
