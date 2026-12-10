@@ -415,10 +415,20 @@ fn attach_bgra_appsink(pipeline: &gst::Pipeline, slot: Arc<SourceSlot>) -> Resul
         .context("falta appsink")?
         .downcast::<gstreamer_app::AppSink>()
         .map_err(|_| anyhow::anyhow!("sink no es AppSink"))?;
+    let last_push = Mutex::new(None::<Instant>);
+    let min_interval = Duration::from_millis(14);
     sink.set_callbacks(
         gstreamer_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                let now = Instant::now();
+                {
+                    let mut prev = last_push.lock();
+                    if prev.is_some_and(|t| now.duration_since(t) < min_interval) {
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
+                    *prev = Some(now);
+                }
                 let caps = sample.caps().ok_or(gst::FlowError::Error)?;
                 let structure = caps.structure(0).ok_or(gst::FlowError::Error)?;
                 let width = structure.get::<i32>("width").map_err(|_| gst::FlowError::Error)? as u32;
@@ -548,14 +558,12 @@ async fn run_pipewire(id: u64, kind: CaptureSource, slot: &Arc<SourceSlot>) -> R
             }
             let dmabuf_desc = "pipewiresrc name=screen keepalive-time=1000 \
                 ! queue leaky=downstream max-size-buffers=2 \
-                ! videorate drop-only=true max-rate=60 \
                 ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=(string){AR24,XR24},pixel-aspect-ratio=1/1 \
                 ! glupload name=screen_upload ! glcolorconvert ! video/x-raw(memory:GLMemory),format=BGRA \
                 ! gldownload ! video/x-raw,format=BGRA \
                 ! appsink name=sink max-buffers=1 drop=true sync=false wait-on-eos=false";
             let shm_desc = "pipewiresrc name=screen keepalive-time=1000 \
                 ! queue leaky=downstream max-size-buffers=2 \
-                ! videorate drop-only=true max-rate=60 \
                 ! videoconvert n-threads=0 ! video/x-raw,format=BGRA \
                 ! appsink name=sink max-buffers=1 drop=true sync=false wait-on-eos=false";
 
@@ -659,8 +667,7 @@ fn spawn_v4l2(id: u64, device_id: String, slot: Arc<SourceSlot>) -> Option<JoinH
 fn run_v4l2(device_id: &str, slot: &Arc<SourceSlot>) -> Result<()> {
     gst::init().context("no se pudo inicializar GStreamer")?;
     let desc = "v4l2src name=cam ! queue leaky=downstream max-size-buffers=2 \
-        ! decodebin ! videorate drop-only=true max-rate=60 \
-        ! videoconvert n-threads=0 ! video/x-raw,format=BGRA \
+        ! decodebin ! videoconvert n-threads=0 ! video/x-raw,format=BGRA \
         ! appsink name=sink max-buffers=1 drop=true sync=false wait-on-eos=false";
     let pipeline = gst::parse::launch(desc)?
         .downcast::<gst::Pipeline>()

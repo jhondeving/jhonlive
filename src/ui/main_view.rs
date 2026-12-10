@@ -4139,10 +4139,12 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
     #[cfg(target_os = "macos")]
     let status = status.child(super::gpu::status_item(main, cx));
     #[cfg(target_os = "linux")]
-    let status = status.children(s.encoders.iter().map(|encoder| item(None, encoder.name.to_string(), muted)));
+    let status = status
+        .children(s.encoders.iter().map(|encoder| item(None, encoder.name.to_string(), muted)))
+        .when_some(s.gpu_label.clone(), |el, gpu| el.child(item(None, steady(gpu, "GPU 0000 MHz"), muted)));
     status
-        .child(item(Some(Icon::new(IconName::Cpu)), steady(format!("{:.1} %", s.cpu_percent), "000.0 %"), muted))
-        .child(item(Some(Icon::new(IconName::MemoryStick)), steady(format!("{:.0} MB", s.mem_mb), "0000 MB"), muted))
+        .child(item(Some(Icon::new(IconName::Cpu)), steady(format!("CPU {:.1} %", s.cpu_percent), "CPU 000.0 %"), muted))
+        .child(item(Some(Icon::new(IconName::MemoryStick)), steady(format!("RAM {:.0} MB", s.mem_mb), "RAM 0000 MB"), muted))
 }
 
 /// Indicador real de señal de red y estado de transmisión:

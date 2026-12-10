@@ -360,7 +360,11 @@ struct Outputs<'a> {
 
 impl<'a> Outputs<'a> {
     fn new(pipeline: &'a gst::Pipeline, shared: &'a Shared, audio: &'a AudioSettings, replay: ReplayBuffer) -> Self {
-        shared.stats.lock().net_online = read_net_online();
+        {
+            let mut st = shared.stats.lock();
+            st.net_online = read_net_online();
+            st.gpu_label = read_gpu_status();
+        }
         Self {
             pipeline,
             shared,
@@ -575,6 +579,7 @@ impl<'a> Outputs<'a> {
 
         let mut stats = self.shared.stats.lock();
         stats.net_online = read_net_online();
+        stats.gpu_label = read_gpu_status();
         if let Some(mem_mb) = read_proc_rss_mb() {
             stats.mem_mb = mem_mb;
         }
@@ -726,6 +731,32 @@ fn read_net_online() -> bool {
         std::fs::read_to_string(entry.path().join("operstate"))
             .is_ok_and(|s| s.trim().eq_ignore_ascii_case("up"))
     })
+}
+
+/// Lee telemetría real de GPU desde sysfs Linux sin inventar valores:
+/// - AMD (`amdgpu`): porcentaje real (`gpu_busy_percent`).
+/// - Intel (`i915`/`xe`): frecuencia real actual (`gt_cur_freq_mhz`).
+fn read_gpu_status() -> Option<String> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(busy) = std::fs::read_to_string(path.join("device/gpu_busy_percent"))
+            && let Ok(pct) = busy.trim().parse::<u32>()
+        {
+            return Some(format!("GPU {pct} %"));
+        }
+        if let Ok(freq) = std::fs::read_to_string(path.join("gt_cur_freq_mhz"))
+            && let Ok(mhz) = freq.trim().parse::<u32>()
+        {
+            return Some(format!("GPU {mhz} MHz"));
+        }
+    }
+    None
 }
 
 struct Branch {
