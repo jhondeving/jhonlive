@@ -3,6 +3,12 @@
 
 use crate::config::TransitionKind;
 
+/// División exacta por 255 sin instrucción `div` (auto-vectorizable en SIMD).
+#[inline]
+fn div255(x: u32) -> u8 {
+    ((x + 1 + (x >> 8)) >> 8) as u8
+}
+
 /// Aplica la transición in-place sobre `dst` (fotograma entrante) usando `prev`
 /// (fotograma saliente) con progreso normalizado `progress` en `[0.0, 1.0]`.
 pub fn apply(dst: &mut [u8], prev: &[u8], width: u32, height: u32, kind: TransitionKind, progress: f32) {
@@ -16,50 +22,46 @@ pub fn apply(dst: &mut [u8], prev: &[u8], width: u32, height: u32, kind: Transit
             let a = (t * 255.0).round() as u32;
             let inv = 255 - a;
             for (d, &p) in dst.iter_mut().zip(prev.iter()) {
-                *d = ((*d as u32 * a + p as u32 * inv) / 255) as u8;
+                *d = div255(*d as u32 * a + p as u32 * inv);
             }
         }
         TransitionKind::FadeToBlack => {
             if t < 0.5 {
                 let k = ((1.0 - t * 2.0) * 255.0).round() as u32;
                 for (d, p) in dst.chunks_exact_mut(4).zip(prev.chunks_exact(4)) {
-                    d[0] = ((p[0] as u32 * k) / 255) as u8;
-                    d[1] = ((p[1] as u32 * k) / 255) as u8;
-                    d[2] = ((p[2] as u32 * k) / 255) as u8;
+                    d[0] = div255(p[0] as u32 * k);
+                    d[1] = div255(p[1] as u32 * k);
+                    d[2] = div255(p[2] as u32 * k);
                     d[3] = 255;
                 }
             } else {
                 let k = (((t - 0.5) * 2.0) * 255.0).round() as u32;
                 for d in dst.chunks_exact_mut(4) {
-                    d[0] = ((d[0] as u32 * k) / 255) as u8;
-                    d[1] = ((d[1] as u32 * k) / 255) as u8;
-                    d[2] = ((d[2] as u32 * k) / 255) as u8;
+                    d[0] = div255(d[0] as u32 * k);
+                    d[1] = div255(d[1] as u32 * k);
+                    d[2] = div255(d[2] as u32 * k);
                     d[3] = 255;
                 }
             }
         }
         TransitionKind::Slide => {
-            // Deslizamiento horizontal suave (ease-out cúbico): la escena nueva
-            // entra desde la derecha empujando a la saliente hacia la izquierda.
+            // Deslizamiento horizontal in-place (sin buffer temporal ni doble copia):
+            // la escena nueva entra desde la derecha empujando la saliente a la izquierda.
             let eased = ease_out_cubic(t);
             let split = ((eased * width as f32).round() as usize).clamp(0, width as usize);
             let stride = width as usize * 4;
-            let mut row_tmp = vec![0u8; stride];
             let incoming_bytes = split * 4;
             let outgoing_bytes = stride - incoming_bytes;
             for y in 0..height as usize {
                 let off = y * stride;
                 let drow = &mut dst[off..off + stride];
                 let prow = &prev[off..off + stride];
-                // Parte izquierda: resto de la escena saliente desplazada a la izquierda.
+                if incoming_bytes > 0 && outgoing_bytes > 0 {
+                    drow.copy_within(0..incoming_bytes, outgoing_bytes);
+                }
                 if outgoing_bytes > 0 {
-                    row_tmp[..outgoing_bytes].copy_from_slice(&prow[incoming_bytes..]);
+                    drow[..outgoing_bytes].copy_from_slice(&prow[incoming_bytes..]);
                 }
-                // Parte derecha: escena entrante entrando desde la derecha.
-                if incoming_bytes > 0 {
-                    row_tmp[outgoing_bytes..].copy_from_slice(&drow[..incoming_bytes]);
-                }
-                drow.copy_from_slice(&row_tmp);
             }
         }
         TransitionKind::Swipe => {

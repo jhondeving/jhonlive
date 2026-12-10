@@ -298,6 +298,7 @@ fn css_injection_script(css: &str) -> String {
 /// Cliente WebSocket RFC 6455 minimalista para `127.0.0.1` (CDP local).
 struct CdpSocket {
     reader: BufReader<TcpStream>,
+    frame_buf: Vec<u8>,
 }
 
 impl CdpSocket {
@@ -327,7 +328,7 @@ impl CdpSocket {
                 break;
             }
         }
-        Ok(Self { reader })
+        Ok(Self { reader, frame_buf: Vec::new() })
     }
 
     fn send_text(&mut self, text: &str) -> Result<()> {
@@ -377,10 +378,11 @@ impl CdpSocket {
             } else {
                 None
             };
-            let mut payload = vec![0u8; len as usize];
-            self.reader.read_exact(&mut payload)?;
+            let payload_len = len as usize;
+            self.frame_buf.resize(payload_len, 0);
+            self.reader.read_exact(&mut self.frame_buf)?;
             if let Some(m) = mask {
-                for (i, b) in payload.iter_mut().enumerate() {
+                for (i, b) in self.frame_buf.iter_mut().enumerate() {
                     *b ^= m[i & 3];
                 }
             }
@@ -388,21 +390,25 @@ impl CdpSocket {
             match opcode {
                 0x01 => {
                     is_text = true;
-                    message.extend_from_slice(&payload);
+                    message.extend_from_slice(&self.frame_buf);
                     if fin {
-                        return Ok(Some(String::from_utf8_lossy(&message).into_owned()));
+                        let s = String::from_utf8(message)
+                            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                        return Ok(Some(s));
                     }
                 }
                 0x00 if is_text => {
-                    message.extend_from_slice(&payload);
+                    message.extend_from_slice(&self.frame_buf);
                     if fin {
-                        return Ok(Some(String::from_utf8_lossy(&message).into_owned()));
+                        let s = String::from_utf8(message)
+                            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                        return Ok(Some(s));
                     }
                 }
                 0x08 => bail!("conexión CDP cerrada por Chromium"),
                 0x09 => {
                     // Responder Pong a Ping de control sin interrumpir un mensaje fragmentado.
-                    let pong = encode_ws_frame(0x8A, &payload);
+                    let pong = encode_ws_frame(0x8A, &self.frame_buf);
                     let _ = self.reader.get_mut().write_all(&pong);
                     let _ = self.reader.get_mut().flush();
                 }

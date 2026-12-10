@@ -100,6 +100,9 @@ pub(super) struct Shared {
     pub show_main: AtomicBool,
     pub show_vertical: AtomicBool,
     pub vertical_size: Mutex<Option<(u32, u32)>>,
+    pub preview_size_main: Mutex<Option<(u32, u32)>>,
+    pub preview_size_vertical: Mutex<Option<(u32, u32)>>,
+    pub config_version: AtomicU64,
     pub preview_tx: async_channel::Sender<()>,
     pub preview_frames: AtomicU64,
     preview_seen: Mutex<Instant>,
@@ -133,6 +136,9 @@ impl Engine {
             show_main: AtomicBool::new(true),
             show_vertical: AtomicBool::new(config.vertical.enabled),
             vertical_size: Mutex::new(vertical_init),
+            preview_size_main: Mutex::default(),
+            preview_size_vertical: Mutex::default(),
+            config_version: AtomicU64::new(1),
             preview_tx,
             preview_frames: AtomicU64::new(0),
             preview_seen: Mutex::new(Instant::now()),
@@ -178,14 +184,17 @@ impl Engine {
             config.scenes.push(scene.clone());
         }
         config.active_scene = scene.id;
+        self.shared.config_version.fetch_add(1, Ordering::Release);
     }
 
     pub fn set_scenes(&self, scenes: &[Scene]) {
         self.config.lock().scenes = scenes.to_vec();
+        self.shared.config_version.fetch_add(1, Ordering::Release);
     }
 
     pub fn set_video(&self, video: &VideoSettings) {
         self.config.lock().video = video.clone();
+        self.shared.config_version.fetch_add(1, Ordering::Release);
     }
 
     pub fn apply_audio(&self, audio: &AudioSettings) {
@@ -208,6 +217,7 @@ impl Engine {
         if size.is_none() {
             *self.shared.preview_vertical.lock() = None;
         }
+        self.shared.config_version.fetch_add(1, Ordering::Release);
     }
 
     pub fn set_source_geometry(&self, id: u64, canvas: Canvas, rect: Rect, crop: Crop) {
@@ -221,6 +231,7 @@ impl Engine {
                 canvas,
                 Layout { x: rect.0, y: rect.1, w: rect.2, h: rect.3, crop, visible },
             );
+            self.shared.config_version.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -242,7 +253,27 @@ impl Engine {
         }
     }
 
-    pub fn set_preview_size(&self, _: Canvas, _: u32, _: u32) {}
+    pub fn set_preview_size(&self, canvas: Canvas, width: u32, height: u32) {
+        if width < 64 || height < 64 {
+            return;
+        }
+        // Alinea a pares y acota a la resolución máxima de preview para evitar
+        // sobrerenderizar y subir píxeles invisibles a GPUI.
+        let (max_w, max_h) = match canvas {
+            Canvas::Main => (crate::linux::PREVIEW_SIZE[0] as u32, crate::linux::PREVIEW_SIZE[1] as u32),
+            Canvas::Vertical => (super::compositor::VERTICAL_PREVIEW_SIZE[0], super::compositor::VERTICAL_PREVIEW_SIZE[1]),
+        };
+        let w = (width.clamp(160, max_w) & !1).max(160);
+        let h = (height.clamp(90, max_h) & !1).max(90);
+        let slot = match canvas {
+            Canvas::Main => &self.shared.preview_size_main,
+            Canvas::Vertical => &self.shared.preview_size_vertical,
+        };
+        let mut guard = slot.lock();
+        if *guard != Some((w, h)) {
+            *guard = Some((w, h));
+        }
+    }
     pub fn preview_seen(&self) { *self.shared.preview_seen.lock() = Instant::now(); }
     pub fn preview_visible(&self) -> bool { self.shared.preview_seen.lock().elapsed() < std::time::Duration::from_secs(1) }
     pub fn native_size(&self, id: u64) -> Option<(f32, f32)> { self.shared.native_sizes.lock().get(&id).copied() }

@@ -20,7 +20,7 @@ use fast_image_resize::{
 use parking_lot::Mutex;
 
 use super::core::{EncoderChannels, FrameHealth, Shared};
-use super::filters::PreparedFilters;
+use super::filters::{MaskCache, PreparedFilters};
 use super::sources::{SourceFrame, SourceManager};
 use super::transitions;
 use crate::config::{
@@ -159,7 +159,8 @@ fn canvas_fingerprint(
 struct OverlayRenderer {
     font_system: FontSystem,
     swash_cache: SwashCache,
-    cache: HashMap<u64, Arc<SourceFrame>>,
+    cache: HashMap<u64, (Arc<SourceFrame>, u64)>,
+    tick: u64,
 }
 
 impl OverlayRenderer {
@@ -168,6 +169,7 @@ impl OverlayRenderer {
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
             cache: HashMap::new(),
+            tick: 0,
         }
     }
 
@@ -178,13 +180,15 @@ impl OverlayRenderer {
         bg_rgb: u32,
         bg_alpha: u8,
     ) -> Arc<SourceFrame> {
+        self.tick = self.tick.wrapping_add(1);
         let mut hasher = DefaultHasher::new();
         lines.hash(&mut hasher);
         font_size.to_bits().hash(&mut hasher);
         bg_rgb.hash(&mut hasher);
         bg_alpha.hash(&mut hasher);
         let key = hasher.finish();
-        if let Some(cached) = self.cache.get(&key) {
+        if let Some((cached, used)) = self.cache.get_mut(&key) {
+            *used = self.tick;
             return cached.clone();
         }
         let font_size = font_size.clamp(14.0, 72.0);
@@ -276,10 +280,12 @@ impl OverlayRenderer {
         });
 
         let frame = Arc::new(SourceFrame { width, height, bgra });
-        if self.cache.len() >= 32 {
-            self.cache.clear();
+        if self.cache.len() >= 32
+            && let Some(&lru_key) = self.cache.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| k)
+        {
+            self.cache.remove(&lru_key);
         }
-        self.cache.insert(key, frame.clone());
+        self.cache.insert(key, (frame.clone(), self.tick));
         frame
     }
 }
@@ -293,8 +299,9 @@ fn run_loop(
     let mut sources = SourceManager::new();
     let mut overlays = OverlayRenderer::new();
     let mut scaler = SimdScaler::new();
-    let [pw, ph] = PREVIEW_SIZE;
-    let (pw, ph) = (pw as u32, ph as u32);
+    let mut masks = MaskCache::new();
+    let [default_pw, default_ph] = PREVIEW_SIZE;
+    let (default_pw, default_ph) = (default_pw as u32, default_ph as u32);
     let mut fps_window = Instant::now();
     let mut frames_in_window = 0u64;
     let mut last_scene_id: Option<u64> = None;
@@ -303,20 +310,47 @@ fn run_loop(
     let mut last_main_sig: Option<u64> = None;
     let mut last_vert_sig: Option<u64> = None;
     let mut fade: Option<FadeState> = None;
+    let mut last_config_ver: u64 = 0;
+    let mut last_vertical_active: Option<bool> = None;
+    let mut last_countdown_sync = Instant::now();
+    let mut cached_scenes: Vec<Scene> = Vec::new();
+    let mut cached_scene = Scene::new("");
+    let mut canvas_w = 1920.0f32;
+    let mut canvas_h = 1080.0f32;
+    let mut target_fps = 30u32;
+    let mut eco_preview = true;
+    let mut has_countdown = false;
 
     while !stop.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
-        let (scenes, scene, canvas_w, canvas_h, target_fps, eco_preview) = {
+        let vertical_size = *shared.vertical_size.lock();
+        let vertical_active = vertical_size.is_some();
+        let cur_config_ver = shared.config_version.load(Ordering::Acquire);
+        let need_config_reload = cur_config_ver != last_config_ver || last_vertical_active != Some(vertical_active);
+        let need_countdown_sync = has_countdown && last_countdown_sync.elapsed() >= Duration::from_millis(250);
+
+        if need_config_reload {
             let cfg = config.lock();
-            (
-                cfg.scenes.clone(),
-                cfg.active_scene().clone(),
-                cfg.video.width.max(1) as f32,
-                cfg.video.height.max(1) as f32,
-                cfg.video.fps.clamp(15, 60),
-                cfg.video.eco_preview,
-            )
-        };
+            cached_scenes = cfg.scenes.clone();
+            cached_scene = cfg.active_scene().clone();
+            canvas_w = cfg.video.width.max(1) as f32;
+            canvas_h = cfg.video.height.max(1) as f32;
+            target_fps = cfg.video.fps.clamp(15, 60);
+            eco_preview = cfg.video.eco_preview;
+            has_countdown = cached_scene.sources.iter().any(|s| matches!(s.kind, SourceKind::Countdown(_)));
+            drop(cfg);
+            sources.sync(&cached_scenes, &cached_scene, vertical_active);
+            last_config_ver = cur_config_ver;
+            last_vertical_active = Some(vertical_active);
+            last_countdown_sync = Instant::now();
+        } else if need_countdown_sync {
+            sources.sync(&cached_scenes, &cached_scene, vertical_active);
+            last_countdown_sync = Instant::now();
+        }
+
+        let scene = &cached_scene;
+        let (pw, ph) = shared.preview_size_main.lock().unwrap_or((default_pw, default_ph));
+        let (vpw, vph) = shared.preview_size_vertical.lock().unwrap_or((VERTICAL_PREVIEW_SIZE[0], VERTICAL_PREVIEW_SIZE[1]));
 
         // Detecta cambio de escena para lanzar transición (Fade / FadeToBlack / Slide / Swipe).
         if last_scene_id.is_some_and(|prev| prev != scene.id) {
@@ -336,11 +370,8 @@ fn run_loop(
         }
         last_scene_id = Some(scene.id);
 
-        let vertical_size = *shared.vertical_size.lock();
         let show_main = shared.show_main.load(Ordering::Relaxed);
-        let show_vertical = vertical_size.is_some() && shared.show_vertical.load(Ordering::Relaxed);
-
-        sources.sync(&scenes, &scene, vertical_size.is_some());
+        let show_vertical = vertical_active && shared.show_vertical.load(Ordering::Relaxed);
 
         let (is_encoding_main, is_encoding_vert) = {
             let st = shared.stats.lock();
@@ -391,6 +422,8 @@ fn run_loop(
         let mut native_sizes = HashMap::with_capacity(scene.sources.len());
         let mut updated_meta = false;
 
+        let keep_last_for_transition = !shared.transition.lock().duration().is_zero();
+
         // Lienzo principal (Horizontal): resolución nativa al grabar/emitir, preview en reposo.
         let mut produced = false;
         if show_main || has_main_out {
@@ -406,7 +439,7 @@ fn run_loop(
                 canvas_w,
                 canvas_h,
                 show_main,
-                &scene,
+                scene,
                 sources_gen,
                 &chat_msgs,
                 chat_highlight.as_ref(),
@@ -414,7 +447,7 @@ fn run_loop(
             );
             let main_dirty = fade.is_some()
                 || last_main_sig != Some(main_sig)
-                || last_main.as_ref().is_none_or(|f| f.width != out_w || f.height != out_h);
+                || (has_main_out && last_main.as_ref().is_none_or(|f| f.width != out_w || f.height != out_h));
 
             if main_dirty {
                 let mut main_buf = compose_canvas(
@@ -423,10 +456,11 @@ fn run_loop(
                     out_h,
                     canvas_w,
                     canvas_h,
-                    &scene,
+                    scene,
                     &sources,
                     &mut overlays,
                     &mut scaler,
+                    &mut masks,
                     &chat_msgs,
                     chat_highlight.as_ref(),
                     twitch_alert.as_ref(),
@@ -442,22 +476,31 @@ fn run_loop(
                     transitions::apply(&mut main_buf, &prev.bgra, out_w, out_h, f.kind, alpha);
                 }
 
-                let main_frame = Arc::new(SourceFrame { width: out_w, height: out_h, bgra: main_buf });
-                last_main = Some(main_frame.clone());
                 last_main_sig = Some(main_sig);
-
-                if has_main_out && let Some(tx) = encoder_tx.lock().main.as_ref() {
-                    let _ = tx.try_send(main_frame.clone());
-                }
-                if show_main {
-                    let preview_buf = if (out_w, out_h) == (pw, ph) {
-                        main_frame.bgra.clone()
-                    } else {
-                        scaler.downscale_bgra(&main_frame.bgra, out_w, out_h, pw, ph)
-                    };
-                    if let Some(render_image) = to_render_image(pw, ph, preview_buf) {
+                if !has_main_out && !keep_last_for_transition && show_main && (out_w, out_h) == (pw, ph) {
+                    // Cero copias: mueve el buffer directamente a GPUI cuando no hay salida ni transición.
+                    last_main = None;
+                    if let Some(render_image) = to_render_image(pw, ph, main_buf) {
                         *shared.preview_main.lock() = Some((render_image, Instant::now()));
                         produced = true;
+                    }
+                } else {
+                    let main_frame = Arc::new(SourceFrame { width: out_w, height: out_h, bgra: main_buf });
+                    last_main = Some(main_frame.clone());
+
+                    if has_main_out && let Some(tx) = encoder_tx.lock().main.as_ref() {
+                        let _ = tx.try_send(main_frame.clone());
+                    }
+                    if show_main {
+                        let preview_buf = if (out_w, out_h) == (pw, ph) {
+                            main_frame.bgra.clone()
+                        } else {
+                            scaler.downscale_bgra(&main_frame.bgra, out_w, out_h, pw, ph)
+                        };
+                        if let Some(render_image) = to_render_image(pw, ph, preview_buf) {
+                            *shared.preview_main.lock() = Some((render_image, Instant::now()));
+                            produced = true;
+                        }
                     }
                 }
             } else if has_main_out
@@ -471,7 +514,6 @@ fn run_loop(
 
         // Lienzo vertical (9:16) compartiendo las mismas capturas sin duplicar fuentes.
         if let Some((vw_cfg, vh_cfg)) = vertical_size && (show_vertical || has_vert_out) {
-            let [vpw, vph] = VERTICAL_PREVIEW_SIZE;
             let (vout_w, vout_h) = if has_vert_out {
                 (vw_cfg.max(360), vh_cfg.max(640))
             } else {
@@ -484,7 +526,7 @@ fn run_loop(
                 vw_cfg.max(1) as f32,
                 vh_cfg.max(1) as f32,
                 show_vertical,
-                &scene,
+                scene,
                 sources_gen,
                 &chat_msgs,
                 chat_highlight.as_ref(),
@@ -492,7 +534,7 @@ fn run_loop(
             );
             let vert_dirty = fade.is_some()
                 || last_vert_sig != Some(vert_sig)
-                || last_vert.as_ref().is_none_or(|f| f.width != vout_w || f.height != vout_h);
+                || (has_vert_out && last_vert.as_ref().is_none_or(|f| f.width != vout_w || f.height != vout_h));
 
             if vert_dirty {
                 let collect_meta = !(show_main || has_main_out);
@@ -502,10 +544,11 @@ fn run_loop(
                     vout_h,
                     vw_cfg.max(1) as f32,
                     vh_cfg.max(1) as f32,
-                    &scene,
+                    scene,
                     &sources,
                     &mut overlays,
                     &mut scaler,
+                    &mut masks,
                     &chat_msgs,
                     chat_highlight.as_ref(),
                     twitch_alert.as_ref(),
@@ -523,22 +566,30 @@ fn run_loop(
                     transitions::apply(&mut vert_buf, &prev.bgra, vout_w, vout_h, f.kind, alpha);
                 }
 
-                let vert_frame = Arc::new(SourceFrame { width: vout_w, height: vout_h, bgra: vert_buf });
-                last_vert = Some(vert_frame.clone());
                 last_vert_sig = Some(vert_sig);
-
-                if has_vert_out && let Some(tx) = encoder_tx.lock().vertical.as_ref() {
-                    let _ = tx.try_send(vert_frame.clone());
-                }
-                if show_vertical {
-                    let preview_buf = if (vout_w, vout_h) == (vpw, vph) {
-                        vert_frame.bgra.clone()
-                    } else {
-                        scaler.downscale_bgra(&vert_frame.bgra, vout_w, vout_h, vpw, vph)
-                    };
-                    if let Some(render_image) = to_render_image(vpw, vph, preview_buf) {
+                if !has_vert_out && !keep_last_for_transition && show_vertical && (vout_w, vout_h) == (vpw, vph) {
+                    last_vert = None;
+                    if let Some(render_image) = to_render_image(vpw, vph, vert_buf) {
                         *shared.preview_vertical.lock() = Some((render_image, Instant::now()));
                         produced = true;
+                    }
+                } else {
+                    let vert_frame = Arc::new(SourceFrame { width: vout_w, height: vout_h, bgra: vert_buf });
+                    last_vert = Some(vert_frame.clone());
+
+                    if has_vert_out && let Some(tx) = encoder_tx.lock().vertical.as_ref() {
+                        let _ = tx.try_send(vert_frame.clone());
+                    }
+                    if show_vertical {
+                        let preview_buf = if (vout_w, vout_h) == (vpw, vph) {
+                            vert_frame.bgra.clone()
+                        } else {
+                            scaler.downscale_bgra(&vert_frame.bgra, vout_w, vout_h, vpw, vph)
+                        };
+                        if let Some(render_image) = to_render_image(vpw, vph, preview_buf) {
+                            *shared.preview_vertical.lock() = Some((render_image, Instant::now()));
+                            produced = true;
+                        }
                     }
                 }
             } else if has_vert_out
@@ -701,6 +752,7 @@ fn compose_canvas(
     sources: &SourceManager,
     overlays: &mut OverlayRenderer,
     scaler: &mut SimdScaler,
+    masks: &mut MaskCache,
     chat_msgs: &[ChatMessage],
     chat_highlight: Option<&ChatHighlight>,
     twitch_alert: Option<&TwitchAlert>,
@@ -708,12 +760,53 @@ fn compose_canvas(
     mut native_sizes: Option<&mut HashMap<u64, (f32, f32)>>,
 ) -> Vec<u8> {
     let mut canvas = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
-    for px in canvas.chunks_exact_mut(4) {
-        px[3] = 255;
-    }
-
     let scale_x = out_w as f32 / canvas_w;
     let scale_y = out_h as f32 / canvas_h;
+
+    // Si la primera capa visible cubre el 100 % del lienzo de forma opaca y sin
+    // filtros, evitamos la pasada previa de limpieza alpha = 255 sobre todo el buffer.
+    let first_covers_full = scene
+        .sources
+        .iter()
+        .find(|s| s.layout(canvas_kind).visible && s.opacity >= 0.999)
+        .is_some_and(|s| {
+            let opaque_kind = matches!(
+                s.kind,
+                SourceKind::Display { .. }
+                    | SourceKind::Window { .. }
+                    | SourceKind::Camera { .. }
+                    | SourceKind::Video { .. }
+                    | SourceKind::Color { .. }
+            );
+            if !opaque_kind || !PreparedFilters::from_effects(&s.effects, scale_x.min(scale_y)).is_identity() {
+                return false;
+            }
+            let l = s.layout(canvas_kind);
+            let rx = l.x * scale_x;
+            let ry = l.y * scale_y;
+            let rw = l.w * scale_x;
+            let rh = l.h * scale_y;
+            if rx > 0.0 || ry > 0.0 || rx + rw < out_w as f32 || ry + rh < out_h as f32 {
+                return false;
+            }
+            if matches!(s.kind, SourceKind::Color { .. }) {
+                return true;
+            }
+            sources.frame(s.id).is_some_and(|(frame, _)| {
+                let native = (frame.width.max(1) as f32, frame.height.max(1) as f32);
+                let crop = l.crop.clamped(native);
+                let (fitted, _) = contain((rx, ry, rw, rh), crop.visible(native));
+                fitted.0 <= 0.0
+                    && fitted.1 <= 0.0
+                    && fitted.0 + fitted.2 >= out_w as f32
+                    && fitted.1 + fitted.3 >= out_h as f32
+            })
+        });
+    if !first_covers_full {
+        for px in canvas.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
 
     for source in &scene.sources {
         let layout = source.layout(canvas_kind);
@@ -734,7 +827,7 @@ fn compose_canvas(
                     let bg = hi.background.unwrap_or(0x16181F);
                     let card = overlays.render_card(&lines, 24.0, bg, 220);
                     let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
-                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false, scaler);
+                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false, scaler, masks);
                 }
                 continue;
             }
@@ -752,7 +845,7 @@ fn compose_canvas(
                 if !recent.is_empty() {
                     let card = overlays.render_card(&recent, feed.size, 0x101218, 195);
                     let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
-                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false, scaler);
+                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false, scaler, masks);
                 }
                 continue;
             }
@@ -764,7 +857,7 @@ fn compose_canvas(
                     }
                     let card = overlays.render_card(&lines, 26.0, 0x5B2ECC, 230);
                     let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
-                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false, scaler);
+                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false, scaler, masks);
                 }
                 continue;
             }
@@ -810,7 +903,7 @@ fn compose_canvas(
                 | SourceKind::Color { .. }
         );
         let fx = PreparedFilters::from_effects(&source.effects, scale_x.min(scale_y));
-        blit_bgra(&mut canvas, out_w, out_h, &frame, dst_rect, uv, opacity, &fx, source_opaque, scaler);
+        blit_bgra(&mut canvas, out_w, out_h, &frame, dst_rect, uv, opacity, &fx, source_opaque, scaler, masks);
     }
 
     canvas
@@ -831,6 +924,7 @@ fn blit_bgra(
     filters: &PreparedFilters,
     source_opaque: bool,
     scaler: &mut SimdScaler,
+    masks: &mut MaskCache,
 ) {
     let (rx, ry, rw, rh) = rect;
     if rw < 1.0 || rh < 1.0 || src.width == 0 || src.height == 0 {
@@ -857,6 +951,8 @@ fn blit_bgra(
     let span_h = (y1 - y0) as usize;
     let dst_stride = (dst_w as usize) * 4;
     let is_unit_scale = (du - 1.0).abs() < 1e-4 && (dv - 1.0).abs() < 1e-4;
+    let cached_mask = (!no_filters && filters.has_mask_or_border())
+        .then(|| masks.get_or_build(filters, span_w, span_h, x0 as f32 - rx, y0 as f32 - ry, rw, rh));
 
     // Si la fuente requiere escalado, pre-escalamos la sub-región visible con SIMD
     // (Area / Bicubic Catmull-Rom) en el buffer scratch reutilizable. Así tanto
@@ -886,22 +982,23 @@ fn blit_bgra(
                 let dst_row = &mut dst[dst_row_off..dst_row_off + scaled_stride];
 
                 if fast_opaque {
-                    dst_row.copy_from_slice(s_row);
-                    // Garantiza alpha = 255 incluso en capturas PipeWire XR24 (XRGB8888).
-                    for px in dst_row.chunks_exact_mut(4) {
-                        px[3] = 255;
+                    // Una sola pasada de escritura en RAM (copia BGRA + garantiza alpha = 255 para XR24).
+                    for (d_px, s_px) in dst_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)) {
+                        d_px[0] = s_px[0];
+                        d_px[1] = s_px[1];
+                        d_px[2] = s_px[2];
+                        d_px[3] = 255;
                     }
                     continue;
                 }
 
-                let ly = (dy as f32 + 0.5) - ry;
+                let mask_row = cached_mask.as_deref().map(|m| &m.data[row_idx * span_w..(row_idx + 1) * span_w]);
                 for (i, s_px) in s_row.chunks_exact(4).enumerate() {
                     let d = i * 4;
                     let (mut sb, mut sg, mut sr, mut sa) =
                         (s_px[0], s_px[1], s_px[2], if source_opaque { 255 } else { s_px[3] });
                     if !no_filters {
-                        let lx = ((x0 + i as i32) as f32 + 0.5) - rx;
-                        let (mask_cov, is_border) = filters.eval_mask(lx, ly, rw, rh);
+                        let (mask_cov, is_border) = mask_row.map_or((255, false), |r| (r[i][0], r[i][1] != 0));
                         if mask_cov == 0 {
                             continue;
                         }
@@ -954,7 +1051,7 @@ fn blit_bgra(
         no_filters && is_unit_scale && opaque_layer && source_opaque && start_sx_off + span_w * 4 <= src_stride;
     let fast_fill_opaque = !fast_row_copy && no_filters && opaque_layer && source_opaque;
 
-    for dy in y0..y1 {
+    for (row_idx, dy) in (y0..y1).enumerate() {
         let sy = (src_v_start + ((dy as f32 + 0.5) - ry) * dv) as i32;
         let src_row_off = (sy.clamp(0, max_sy as i32) as usize) * src_stride;
         let dst_row_off = (dy as usize) * dst_stride + (x0 as usize) * 4;
@@ -962,9 +1059,12 @@ fn blit_bgra(
         let dst_row = &mut dst[dst_row_off..dst_row_off + span_w * 4];
 
         if fast_row_copy {
-            dst_row.copy_from_slice(&src_row[start_sx_off..start_sx_off + span_w * 4]);
-            for px in dst_row.chunks_exact_mut(4) {
-                px[3] = 255;
+            let s_slice = &src_row[start_sx_off..start_sx_off + span_w * 4];
+            for (d_px, s_px) in dst_row.chunks_exact_mut(4).zip(s_slice.chunks_exact(4)) {
+                d_px[0] = s_px[0];
+                d_px[1] = s_px[1];
+                d_px[2] = s_px[2];
+                d_px[3] = 255;
             }
             continue;
         }
@@ -978,7 +1078,7 @@ fn blit_bgra(
             continue;
         }
 
-        let ly = (dy as f32 + 0.5) - ry;
+        let mask_row = cached_mask.as_deref().map(|m| &m.data[row_idx * span_w..(row_idx + 1) * span_w]);
         for (i, &sx_off) in sx_table.iter().enumerate() {
             let d = i * 4;
             let (mut sb, mut sg, mut sr, mut sa) = (
@@ -988,8 +1088,7 @@ fn blit_bgra(
                 if source_opaque { 255 } else { src_row[sx_off + 3] },
             );
             if !no_filters {
-                let lx = ((x0 + i as i32) as f32 + 0.5) - rx;
-                let (mask_cov, is_border) = filters.eval_mask(lx, ly, rw, rh);
+                let (mask_cov, is_border) = mask_row.map_or((255, false), |r| (r[i][0], r[i][1] != 0));
                 if mask_cov == 0 {
                     continue;
                 }
@@ -1036,13 +1135,14 @@ mod tests {
             px[3] = 255;
         }
         let mut scaler = SimdScaler::new();
+        let mut masks = MaskCache::new();
         let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
         let red = SourceFrame { width: 1, height: 1, bgra: vec![0, 0, 255, 255] };
-        blit_bgra(&mut canvas, 4, 4, &red, (0.0, 0.0, 4.0, 4.0), [0.0, 0.0, 1.0, 1.0], 1.0, &no_fx, true, &mut scaler);
+        blit_bgra(&mut canvas, 4, 4, &red, (0.0, 0.0, 4.0, 4.0), [0.0, 0.0, 1.0, 1.0], 1.0, &no_fx, true, &mut scaler, &mut masks);
         assert_eq!(&canvas[0..4], &[0, 0, 255, 255]);
 
         let blue_half = SourceFrame { width: 1, height: 1, bgra: vec![255, 0, 0, 255] };
-        blit_bgra(&mut canvas, 4, 4, &blue_half, (0.0, 0.0, 2.0, 2.0), [0.0, 0.0, 1.0, 1.0], 0.5, &no_fx, false, &mut scaler);
+        blit_bgra(&mut canvas, 4, 4, &blue_half, (0.0, 0.0, 2.0, 2.0), [0.0, 0.0, 1.0, 1.0], 0.5, &no_fx, false, &mut scaler, &mut masks);
         assert!(canvas[0] > 100 && canvas[2] > 100);
         assert_eq!(&canvas[8..12], &[0, 0, 255, 255]);
     }
@@ -1066,8 +1166,9 @@ mod tests {
         let src = SourceFrame { width: 8, height: 8, bgra };
         let mut canvas = vec![0u8; 4 * 4 * 4];
         let mut scaler = SimdScaler::new();
+        let mut masks = MaskCache::new();
         let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
-        blit_bgra(&mut canvas, 4, 4, &src, (0.0, 0.0, 4.0, 4.0), [0.0, 0.0, 1.0, 1.0], 1.0, &no_fx, true, &mut scaler);
+        blit_bgra(&mut canvas, 4, 4, &src, (0.0, 0.0, 4.0, 4.0), [0.0, 0.0, 1.0, 1.0], 1.0, &no_fx, true, &mut scaler, &mut masks);
 
         // Todos los píxeles deben reflejar el promedio (~128) y alpha opaco 255.
         for px in canvas.chunks_exact(4) {

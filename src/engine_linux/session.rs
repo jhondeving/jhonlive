@@ -734,10 +734,14 @@ fn read_net_online() -> bool {
     })
 }
 
-/// Lee telemetría real de GPU desde sysfs Linux sin inventar valores:
-/// - AMD (`amdgpu`): porcentaje real (`gpu_busy_percent`).
-/// - Intel (`i915`/`xe`): frecuencia real actual (`gt_cur_freq_mhz`).
-fn read_gpu_status() -> Option<String> {
+enum GpuSysfsSource {
+    BusyPercent(PathBuf),
+    CurFreqMhz(PathBuf),
+}
+
+static GPU_SYSFS: std::sync::OnceLock<Option<GpuSysfsSource>> = std::sync::OnceLock::new();
+
+fn detect_gpu_sysfs() -> Option<GpuSysfsSource> {
     let entries = std::fs::read_dir("/sys/class/drm").ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -746,18 +750,33 @@ fn read_gpu_status() -> Option<String> {
             continue;
         }
         let path = entry.path();
-        if let Ok(busy) = std::fs::read_to_string(path.join("device/gpu_busy_percent"))
-            && let Ok(pct) = busy.trim().parse::<u32>()
-        {
-            return Some(format!("GPU {pct} %"));
+        let busy_path = path.join("device/gpu_busy_percent");
+        if std::fs::read_to_string(&busy_path).is_ok_and(|s| s.trim().parse::<u32>().is_ok()) {
+            return Some(GpuSysfsSource::BusyPercent(busy_path));
         }
-        if let Ok(freq) = std::fs::read_to_string(path.join("gt_cur_freq_mhz"))
-            && let Ok(mhz) = freq.trim().parse::<u32>()
-        {
-            return Some(format!("GPU {mhz} MHz"));
+        let freq_path = path.join("gt_cur_freq_mhz");
+        if std::fs::read_to_string(&freq_path).is_ok_and(|s| s.trim().parse::<u32>().is_ok()) {
+            return Some(GpuSysfsSource::CurFreqMhz(freq_path));
         }
     }
     None
+}
+
+/// Lee telemetría real de GPU desde sysfs Linux sin inventar valores:
+/// - AMD (`amdgpu`): porcentaje real (`gpu_busy_percent`).
+/// - Intel (`i915`/`xe`): frecuencia real actual (`gt_cur_freq_mhz`).
+/// Descubre la ruta sysfs una única vez al inicio para evitar `read_dir` cada segundo.
+fn read_gpu_status() -> Option<String> {
+    match GPU_SYSFS.get_or_init(detect_gpu_sysfs).as_ref()? {
+        GpuSysfsSource::BusyPercent(path) => {
+            let pct = std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()?;
+            Some(format!("GPU {pct} %"))
+        }
+        GpuSysfsSource::CurFreqMhz(path) => {
+            let mhz = std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()?;
+            Some(format!("GPU {mhz} MHz"))
+        }
+    }
 }
 
 struct Branch {

@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
@@ -30,6 +30,7 @@ pub struct SourceFrame {
 struct SourceSlot {
     frame: Mutex<Option<(Arc<SourceFrame>, Instant)>>,
     stop: Arc<AtomicBool>,
+    active: AtomicBool,
     generation: Arc<AtomicU64>,
 }
 
@@ -38,8 +39,17 @@ impl SourceSlot {
         Arc::new(Self {
             frame: Mutex::new(None),
             stop: Arc::new(AtomicBool::new(false)),
+            active: AtomicBool::new(true),
             generation,
         })
+    }
+
+    fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::Relaxed);
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
     }
 
     fn set(&self, frame: Arc<SourceFrame>) {
@@ -117,6 +127,8 @@ pub struct SourceManager {
     generation: Arc<AtomicU64>,
     font_system: FontSystem,
     swash_cache: SwashCache,
+    image_cache: HashMap<String, (Option<SystemTime>, Arc<SourceFrame>)>,
+    gradient_cache: HashMap<u32, Arc<SourceFrame>>,
 }
 
 impl SourceManager {
@@ -126,6 +138,8 @@ impl SourceManager {
             generation: Arc::new(AtomicU64::new(0)),
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
+            image_cache: HashMap::new(),
+            gradient_cache: HashMap::new(),
         }
     }
 
@@ -184,12 +198,17 @@ impl SourceManager {
         }
 
         // Arranca bajo demanda solo las fuentes visibles de la escena activa.
-        for (id, key) in active_visible {
-            if self.sources.contains_key(&id) {
+        for (id, key) in &active_visible {
+            if self.sources.contains_key(id) {
                 continue;
             }
-            let running = self.start_source(id, key);
-            self.sources.insert(id, running);
+            let running = self.start_source(*id, key.clone());
+            self.sources.insert(*id, running);
+        }
+
+        // Pausa la copia de frames en fuentes `keep_warm()` que están en otras escenas u ocultas.
+        for (id, running) in &self.sources {
+            running.slot.set_active(active_visible.contains_key(id));
         }
     }
 
@@ -214,13 +233,30 @@ impl SourceManager {
                 spawn_video_file(id, path.clone(), *looping, *muted, slot.clone())
             }
             SourceKey::Image(path) => {
-                if let Some(frame) = load_image_bgra(path) {
+                let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+                let cached = self
+                    .image_cache
+                    .get(path)
+                    .filter(|(t, _)| *t == mtime)
+                    .map(|(_, f)| f.clone());
+                if let Some(frame) = cached {
+                    slot.set(frame);
+                } else if let Some(frame) = load_image_bgra(path) {
+                    if self.image_cache.len() >= 16 {
+                        self.image_cache.clear();
+                    }
+                    self.image_cache.insert(path.clone(), (mtime, frame.clone()));
                     slot.set(frame);
                 }
                 None
             }
             SourceKey::Color(rgb) => {
-                slot.set(render_studio_gradient_bgra(*rgb));
+                let frame = self
+                    .gradient_cache
+                    .entry(*rgb)
+                    .or_insert_with(|| render_studio_gradient_bgra(*rgb))
+                    .clone();
+                slot.set(frame);
                 None
             }
             SourceKey::Text { text, size_x10, rgb } | SourceKey::Countdown { text, size_x10, rgb } => {
@@ -231,7 +267,9 @@ impl SourceManager {
             SourceKey::Browser(spec) => {
                 let target_slot = slot.clone();
                 browser::spawn_browser(id, spec.clone(), slot.stop.clone(), move |frame| {
-                    target_slot.set(frame);
+                    if target_slot.is_active() {
+                        target_slot.set(frame);
+                    }
                 })
             }
         };
@@ -421,6 +459,9 @@ fn attach_bgra_appsink(pipeline: &gst::Pipeline, slot: Arc<SourceSlot>) -> Resul
         gstreamer_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                if !slot.is_active() {
+                    return Ok(gst::FlowSuccess::Ok);
+                }
                 let now = Instant::now();
                 {
                     let mut prev = last_push.lock();

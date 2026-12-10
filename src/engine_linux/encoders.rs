@@ -4,10 +4,15 @@
 //! 3. Vulkan Video (`vulkanh264enc`)
 //! 4. Software universal (`x264enc`)
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use gstreamer as gst;
 use gst::prelude::*;
 
 use crate::config::{Config, EncoderKind};
+
+static PROBE_CACHE: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
 
 pub struct SelectedEncoder {
     /// Elemento de conversión de color (p. ej. `vapostproc` en GPU o `videoconvert n-threads=0`).
@@ -87,6 +92,13 @@ pub fn label_for_factory(factory: &str, vertical: bool) -> &'static str {
 }
 
 fn probe_encoder(factory: &str, in_caps: &str, converter: &str, out_caps: &str, element: &str) -> bool {
+    let cache_key = format!("{factory}|{converter}");
+    if let Ok(guard) = PROBE_CACHE.lock()
+        && let Some(map) = guard.as_ref()
+        && let Some(&cached) = map.get(&cache_key)
+    {
+        return cached;
+    }
     if gst::ElementFactory::find(factory).is_none() {
         return false;
     }
@@ -106,7 +118,11 @@ fn probe_encoder(factory: &str, in_caps: &str, converter: &str, out_caps: &str, 
                 &[gst::MessageType::Eos, gst::MessageType::Error],
             )
             .is_some_and(|msg| msg.type_() == gst::MessageType::Eos);
-    pipeline.set_state(gst::State::Null).is_ok() && ok
+    let result = pipeline.set_state(gst::State::Null).is_ok() && ok;
+    if let Ok(mut guard) = PROBE_CACHE.lock() {
+        guard.get_or_insert_with(HashMap::new).insert(cache_key, result);
+    }
+    result
 }
 
 #[cfg(test)]
