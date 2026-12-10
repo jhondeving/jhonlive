@@ -13,6 +13,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
+use fast_image_resize::{
+    FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+    images::{Image, ImageRef},
+};
 use parking_lot::Mutex;
 
 use super::core::{EncoderChannels, FrameHealth, Shared};
@@ -288,6 +292,7 @@ fn run_loop(
 ) {
     let mut sources = SourceManager::new();
     let mut overlays = OverlayRenderer::new();
+    let mut scaler = SimdScaler::new();
     let [pw, ph] = PREVIEW_SIZE;
     let (pw, ph) = (pw as u32, ph as u32);
     let mut fps_window = Instant::now();
@@ -421,6 +426,7 @@ fn run_loop(
                     &scene,
                     &sources,
                     &mut overlays,
+                    &mut scaler,
                     &chat_msgs,
                     chat_highlight.as_ref(),
                     twitch_alert.as_ref(),
@@ -447,7 +453,7 @@ fn run_loop(
                     let preview_buf = if (out_w, out_h) == (pw, ph) {
                         main_frame.bgra.clone()
                     } else {
-                        downscale_bgra(&main_frame.bgra, out_w, out_h, pw, ph)
+                        scaler.downscale_bgra(&main_frame.bgra, out_w, out_h, pw, ph)
                     };
                     if let Some(render_image) = to_render_image(pw, ph, preview_buf) {
                         *shared.preview_main.lock() = Some((render_image, Instant::now()));
@@ -499,6 +505,7 @@ fn run_loop(
                     &scene,
                     &sources,
                     &mut overlays,
+                    &mut scaler,
                     &chat_msgs,
                     chat_highlight.as_ref(),
                     twitch_alert.as_ref(),
@@ -527,7 +534,7 @@ fn run_loop(
                     let preview_buf = if (vout_w, vout_h) == (vpw, vph) {
                         vert_frame.bgra.clone()
                     } else {
-                        downscale_bgra(&vert_frame.bgra, vout_w, vout_h, vpw, vph)
+                        scaler.downscale_bgra(&vert_frame.bgra, vout_w, vout_h, vpw, vph)
                     };
                     if let Some(render_image) = to_render_image(vpw, vph, preview_buf) {
                         *shared.preview_vertical.lock() = Some((render_image, Instant::now()));
@@ -575,23 +582,106 @@ fn run_loop(
     sources.shutdown();
 }
 
-fn downscale_bgra(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    let sx_table: Vec<usize> = (0..dst_w)
-        .map(|x| (((x as u64 * src_w as u64) / dst_w as u64) as usize) * 4)
-        .collect();
-    let src_stride = (src_w as usize) * 4;
-    let dst_stride = (dst_w as usize) * 4;
-    for y in 0..dst_h {
-        let sy = ((y as u64 * src_h as u64) / dst_h as u64) as usize;
-        let srow = &src[sy * src_stride..(sy + 1) * src_stride];
-        let drow = &mut dst[y as usize * dst_stride..(y as usize + 1) * dst_stride];
-        for (i, &soff) in sx_table.iter().enumerate() {
-            let doff = i * 4;
-            drow[doff..doff + 4].copy_from_slice(&srow[soff..soff + 4]);
+/// Escalador BGRA acelerado por SIMD (AVX2 / SSE4.1 / NEON) con buffer
+/// reutilizable para evitar alocaciones por frame.
+///
+/// Sigue la misma estrategia de calidad que OBS Studio:
+/// - **Area (`FilterType::Box`)** en reducciones fuertes (> 1.6×): promedia
+///   exactamente los píxeles origen evitando aliasing, moiré y trazos rotos en texto.
+/// - **Bicubic (`FilterType::CatmullRom`)** en escalados moderados (≤ 1.6×, p. ej.
+///   1080p → 720p o ventanas redimensionadas): máxima nitidez sin halos artificiales.
+struct SimdScaler {
+    resizer: Resizer,
+    scratch: Vec<u8>,
+}
+
+impl SimdScaler {
+    fn new() -> Self {
+        Self { resizer: Resizer::new(), scratch: Vec::new() }
+    }
+
+    fn select_alg(scale_down_x: f64, scale_down_y: f64) -> ResizeAlg {
+        if scale_down_x.max(scale_down_y) > 1.6 {
+            ResizeAlg::Convolution(FilterType::Box)
+        } else {
+            ResizeAlg::Convolution(FilterType::CatmullRom)
         }
     }
-    dst
+
+    /// Escala una sub-región recortada (`crop_left..crop_left+crop_w`, ...) de `src`
+    /// al tamaño `(dst_w, dst_h)` dentro del buffer scratch reutilizable.
+    #[allow(clippy::too_many_arguments)]
+    fn resize_crop_into_scratch(
+        &mut self,
+        src: &SourceFrame,
+        crop_left: f64,
+        crop_top: f64,
+        crop_w: f64,
+        crop_h: f64,
+        dst_w: u32,
+        dst_h: u32,
+        use_alpha: bool,
+    ) -> Option<&[u8]> {
+        if src.width == 0 || src.height == 0 || dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        let max_w = f64::from(src.width);
+        let max_h = f64::from(src.height);
+        let left = crop_left.clamp(0.0, (max_w - 1.0).max(0.0));
+        let top = crop_top.clamp(0.0, (max_h - 1.0).max(0.0));
+        let cw = crop_w.clamp(1e-3, (max_w - left).max(1e-3));
+        let ch = crop_h.clamp(1e-3, (max_h - top).max(1e-3));
+        if left + cw > max_w + 1e-6 || top + ch > max_h + 1e-6 {
+            return None;
+        }
+
+        let need = (dst_w as usize).checked_mul(dst_h as usize)?.checked_mul(4)?;
+        if self.scratch.len() < need {
+            self.scratch.resize(need, 0);
+        }
+
+        let src_img = ImageRef::new(src.width, src.height, &src.bgra, PixelType::U8x4).ok()?;
+        let mut dst_img =
+            Image::from_slice_u8(dst_w, dst_h, &mut self.scratch[..need], PixelType::U8x4).ok()?;
+
+        let scale_down_x = cw / f64::from(dst_w);
+        let scale_down_y = ch / f64::from(dst_h);
+        let opts = ResizeOptions::new()
+            .resize_alg(Self::select_alg(scale_down_x, scale_down_y))
+            .crop(left, top, cw.min(max_w - left), ch.min(max_h - top))
+            .use_alpha(use_alpha);
+
+        self.resizer.resize(&src_img, &mut dst_img, &opts).ok()?;
+        Some(&self.scratch[..need])
+    }
+
+    /// Reduce un lienzo completo BGRA para la vista previa usando filtro Area (Box) SIMD.
+    fn downscale_bgra(
+        &mut self,
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Vec<u8> {
+        let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+            return dst;
+        }
+        let Ok(src_img) = ImageRef::new(src_w, src_h, src, PixelType::U8x4) else {
+            return dst;
+        };
+        let Ok(mut dst_img) = Image::from_slice_u8(dst_w, dst_h, &mut dst, PixelType::U8x4) else {
+            return dst;
+        };
+        let scale_x = f64::from(src_w) / f64::from(dst_w);
+        let scale_y = f64::from(src_h) / f64::from(dst_h);
+        let opts = ResizeOptions::new()
+            .resize_alg(Self::select_alg(scale_x, scale_y))
+            .use_alpha(false);
+        let _ = self.resizer.resize(&src_img, &mut dst_img, &opts);
+        dst
+    }
 }
 
 fn to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<gpui_kit::RenderImage>> {
@@ -610,6 +700,7 @@ fn compose_canvas(
     scene: &Scene,
     sources: &SourceManager,
     overlays: &mut OverlayRenderer,
+    scaler: &mut SimdScaler,
     chat_msgs: &[ChatMessage],
     chat_highlight: Option<&ChatHighlight>,
     twitch_alert: Option<&TwitchAlert>,
@@ -643,7 +734,7 @@ fn compose_canvas(
                     let bg = hi.background.unwrap_or(0x16181F);
                     let card = overlays.render_card(&lines, 24.0, bg, 220);
                     let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
-                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false);
+                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false, scaler);
                 }
                 continue;
             }
@@ -661,7 +752,7 @@ fn compose_canvas(
                 if !recent.is_empty() {
                     let card = overlays.render_card(&recent, feed.size, 0x101218, 195);
                     let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
-                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false);
+                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false, scaler);
                 }
                 continue;
             }
@@ -673,7 +764,7 @@ fn compose_canvas(
                     }
                     let card = overlays.render_card(&lines, 26.0, 0x5B2ECC, 230);
                     let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
-                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false);
+                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false, scaler);
                 }
                 continue;
             }
@@ -719,15 +810,15 @@ fn compose_canvas(
                 | SourceKind::Color { .. }
         );
         let fx = PreparedFilters::from_effects(&source.effects, scale_x.min(scale_y));
-        blit_bgra(&mut canvas, out_w, out_h, &frame, dst_rect, uv, opacity, &fx, source_opaque);
+        blit_bgra(&mut canvas, out_w, out_h, &frame, dst_rect, uv, opacity, &fx, source_opaque, scaler);
     }
 
     canvas
 }
 
 /// Copia y mezcla (alpha blend) una región recortada de `src` sobre `dst` en BGRA,
-/// aplicando filtros de `PreparedFilters` (chroma key, máscara SDF y borde) con
-/// rutas rápidas sin ramas de alpha para capas opacas (1:1 y escaladas).
+/// usando escalado SIMD de alta calidad (Area/Bicubic) cuando cambia el tamaño y
+/// aplicando filtros de `PreparedFilters` (chroma key, máscara SDF y borde).
 #[allow(clippy::too_many_arguments)]
 fn blit_bgra(
     dst: &mut [u8],
@@ -739,6 +830,7 @@ fn blit_bgra(
     opacity: f32,
     filters: &PreparedFilters,
     source_opaque: bool,
+    scaler: &mut SimdScaler,
 ) {
     let (rx, ry, rw, rh) = rect;
     if rw < 1.0 || rh < 1.0 || src.width == 0 || src.height == 0 {
@@ -757,13 +849,99 @@ fn blit_bgra(
     let dv = (v1 - v0) * (src.height as f32) / rh;
     let src_u_start = u0 * (src.width as f32);
     let src_v_start = v0 * (src.height as f32);
-    let max_sx = src.width - 1;
-    let max_sy = src.height - 1;
     let op_u32 = (opacity * 255.0).round() as u32;
     let opaque_layer = op_u32 >= 255;
     let no_filters = filters.is_identity();
 
     let span_w = (x1 - x0) as usize;
+    let span_h = (y1 - y0) as usize;
+    let dst_stride = (dst_w as usize) * 4;
+    let is_unit_scale = (du - 1.0).abs() < 1e-4 && (dv - 1.0).abs() < 1e-4;
+
+    // Si la fuente requiere escalado, pre-escalamos la sub-región visible con SIMD
+    // (Area / Bicubic Catmull-Rom) en el buffer scratch reutilizable. Así tanto
+    // pantallas/ventanas opacas como capas con máscara/alpha/chroma mantienen texto nítido.
+    let need_scale = !is_unit_scale && src.width > 1 && src.height > 1 && span_w >= 2 && span_h >= 2;
+    if need_scale {
+        let crop_left = f64::from(src_u_start) + f64::from(x0 as f32 - rx) * f64::from(du);
+        let crop_top = f64::from(src_v_start) + f64::from(y0 as f32 - ry) * f64::from(dv);
+        let crop_w = (span_w as f64) * f64::from(du);
+        let crop_h = (span_h as f64) * f64::from(dv);
+
+        if let Some(scaled) = scaler.resize_crop_into_scratch(
+            src,
+            crop_left,
+            crop_top,
+            crop_w,
+            crop_h,
+            span_w as u32,
+            span_h as u32,
+            !source_opaque,
+        ) {
+            let scaled_stride = span_w * 4;
+            let fast_opaque = no_filters && opaque_layer && source_opaque;
+            for (row_idx, dy) in (y0..y1).enumerate() {
+                let s_row = &scaled[row_idx * scaled_stride..(row_idx + 1) * scaled_stride];
+                let dst_row_off = (dy as usize) * dst_stride + (x0 as usize) * 4;
+                let dst_row = &mut dst[dst_row_off..dst_row_off + scaled_stride];
+
+                if fast_opaque {
+                    dst_row.copy_from_slice(s_row);
+                    // Garantiza alpha = 255 incluso en capturas PipeWire XR24 (XRGB8888).
+                    for px in dst_row.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                    continue;
+                }
+
+                let ly = (dy as f32 + 0.5) - ry;
+                for (i, s_px) in s_row.chunks_exact(4).enumerate() {
+                    let d = i * 4;
+                    let (mut sb, mut sg, mut sr, mut sa) =
+                        (s_px[0], s_px[1], s_px[2], if source_opaque { 255 } else { s_px[3] });
+                    if !no_filters {
+                        let lx = ((x0 + i as i32) as f32 + 0.5) - rx;
+                        let (mask_cov, is_border) = filters.eval_mask(lx, ly, rw, rh);
+                        if mask_cov == 0 {
+                            continue;
+                        }
+                        if is_border {
+                            sb = filters.border_b;
+                            sg = filters.border_g;
+                            sr = filters.border_r;
+                            sa = mask_cov;
+                        } else {
+                            if let Some(chroma) = &filters.chroma {
+                                (sb, sg, sr, sa) = chroma.apply(sb, sg, sr, sa);
+                            }
+                            sa = ((sa as u32 * mask_cov as u32) / 255) as u8;
+                        }
+                    }
+                    if sa == 0 {
+                        continue;
+                    }
+                    let a = if opaque_layer { sa as u32 } else { (sa as u32 * op_u32) / 255 };
+                    if a >= 255 {
+                        dst_row[d] = sb;
+                        dst_row[d + 1] = sg;
+                        dst_row[d + 2] = sr;
+                        dst_row[d + 3] = 255;
+                    } else if a > 0 {
+                        let inv = 255 - a;
+                        dst_row[d] = ((sb as u32 * a + dst_row[d] as u32 * inv) / 255) as u8;
+                        dst_row[d + 1] = ((sg as u32 * a + dst_row[d + 1] as u32 * inv) / 255) as u8;
+                        dst_row[d + 2] = ((sr as u32 * a + dst_row[d + 2] as u32 * inv) / 255) as u8;
+                        dst_row[d + 3] = 255;
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    // Ruta 1:1 (o fuentes sólidas 1×1 como SourceKind::Color): sin escalado.
+    let max_sx = src.width - 1;
+    let max_sy = src.height - 1;
     let mut sx_table = Vec::with_capacity(span_w);
     for dx in x0..x1 {
         let sx = (src_u_start + ((dx as f32 + 0.5) - rx) * du) as i32;
@@ -771,14 +949,10 @@ fn blit_bgra(
     }
 
     let src_stride = (src.width as usize) * 4;
-    let dst_stride = (dst_w as usize) * 4;
-
-    // Ruta rápida 1:1 opaca sin filtros: copia directa por fila.
-    let unit_scale = no_filters && (du - 1.0).abs() < 1e-4 && (dv - 1.0).abs() < 1e-4 && opaque_layer;
     let start_sx_off = sx_table[0];
-    let fast_row_copy = unit_scale && source_opaque && start_sx_off + span_w * 4 <= src_stride;
-    // Ruta rápida escalada opaca sin filtros (caso común: 1080p/1440p -> 720p).
-    let fast_scaled_opaque = !fast_row_copy && no_filters && opaque_layer && source_opaque;
+    let fast_row_copy =
+        no_filters && is_unit_scale && opaque_layer && source_opaque && start_sx_off + span_w * 4 <= src_stride;
+    let fast_fill_opaque = !fast_row_copy && no_filters && opaque_layer && source_opaque;
 
     for dy in y0..y1 {
         let sy = (src_v_start + ((dy as f32 + 0.5) - ry) * dv) as i32;
@@ -789,9 +963,12 @@ fn blit_bgra(
 
         if fast_row_copy {
             dst_row.copy_from_slice(&src_row[start_sx_off..start_sx_off + span_w * 4]);
+            for px in dst_row.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
             continue;
         }
-        if fast_scaled_opaque {
+        if fast_fill_opaque {
             for (d_px, &sx_off) in dst_row.chunks_exact_mut(4).zip(&sx_table) {
                 d_px[0] = src_row[sx_off];
                 d_px[1] = src_row[sx_off + 1];
@@ -808,7 +985,7 @@ fn blit_bgra(
                 src_row[sx_off],
                 src_row[sx_off + 1],
                 src_row[sx_off + 2],
-                src_row[sx_off + 3],
+                if source_opaque { 255 } else { src_row[sx_off + 3] },
             );
             if !no_filters {
                 let lx = ((x0 + i as i32) as f32 + 0.5) - rx;
@@ -858,15 +1035,45 @@ mod tests {
         for px in canvas.chunks_exact_mut(4) {
             px[3] = 255;
         }
+        let mut scaler = SimdScaler::new();
         let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
         let red = SourceFrame { width: 1, height: 1, bgra: vec![0, 0, 255, 255] };
-        blit_bgra(&mut canvas, 4, 4, &red, (0.0, 0.0, 4.0, 4.0), [0.0, 0.0, 1.0, 1.0], 1.0, &no_fx, true);
+        blit_bgra(&mut canvas, 4, 4, &red, (0.0, 0.0, 4.0, 4.0), [0.0, 0.0, 1.0, 1.0], 1.0, &no_fx, true, &mut scaler);
         assert_eq!(&canvas[0..4], &[0, 0, 255, 255]);
 
         let blue_half = SourceFrame { width: 1, height: 1, bgra: vec![255, 0, 0, 255] };
-        blit_bgra(&mut canvas, 4, 4, &blue_half, (0.0, 0.0, 2.0, 2.0), [0.0, 0.0, 1.0, 1.0], 0.5, &no_fx, false);
+        blit_bgra(&mut canvas, 4, 4, &blue_half, (0.0, 0.0, 2.0, 2.0), [0.0, 0.0, 1.0, 1.0], 0.5, &no_fx, false, &mut scaler);
         assert!(canvas[0] > 100 && canvas[2] > 100);
         assert_eq!(&canvas[8..12], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn simd_downscale_preserves_thin_1px_strokes_instead_of_dropping_them() {
+        // Patrón alterno de líneas blancas de 1 px sobre negro (8×8 -> 4×4).
+        // Nearest-neighbor descartaría el 100% de las líneas impares (todo negro);
+        // Area/Box promedia cada bloque 2×2 preservando los trazos de texto.
+        let mut bgra = vec![0u8; 8 * 8 * 4];
+        for y in 0..8 {
+            for x in 0..8 {
+                let off = (y * 8 + x) * 4;
+                let v = if x % 2 == 1 { 255 } else { 0 };
+                bgra[off] = v;
+                bgra[off + 1] = v;
+                bgra[off + 2] = v;
+                bgra[off + 3] = 255;
+            }
+        }
+        let src = SourceFrame { width: 8, height: 8, bgra };
+        let mut canvas = vec![0u8; 4 * 4 * 4];
+        let mut scaler = SimdScaler::new();
+        let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
+        blit_bgra(&mut canvas, 4, 4, &src, (0.0, 0.0, 4.0, 4.0), [0.0, 0.0, 1.0, 1.0], 1.0, &no_fx, true, &mut scaler);
+
+        // Todos los píxeles deben reflejar el promedio (~128) y alpha opaco 255.
+        for px in canvas.chunks_exact(4) {
+            assert!(px[0] > 80 && px[0] < 180, "trazo de 1px perdido o saturado: {:?}", px);
+            assert_eq!(px[3], 255);
+        }
     }
 
     #[test]
