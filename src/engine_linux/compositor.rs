@@ -155,14 +155,34 @@ fn canvas_fingerprint(
 struct OverlayRenderer {
     font_system: FontSystem,
     swash_cache: SwashCache,
+    cache: HashMap<u64, Arc<SourceFrame>>,
 }
 
 impl OverlayRenderer {
     fn new() -> Self {
-        Self { font_system: FontSystem::new(), swash_cache: SwashCache::new() }
+        Self {
+            font_system: FontSystem::new(),
+            swash_cache: SwashCache::new(),
+            cache: HashMap::new(),
+        }
     }
 
-    fn render_card(&mut self, lines: &[(String, u32)], font_size: f32, bg_rgb: u32, bg_alpha: u8) -> SourceFrame {
+    fn render_card(
+        &mut self,
+        lines: &[(String, u32)],
+        font_size: f32,
+        bg_rgb: u32,
+        bg_alpha: u8,
+    ) -> Arc<SourceFrame> {
+        let mut hasher = DefaultHasher::new();
+        lines.hash(&mut hasher);
+        font_size.to_bits().hash(&mut hasher);
+        bg_rgb.hash(&mut hasher);
+        bg_alpha.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(cached) = self.cache.get(&key) {
+            return cached.clone();
+        }
         let font_size = font_size.clamp(14.0, 72.0);
         let line_height = (font_size * 1.35).ceil();
         let full_text = lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
@@ -251,7 +271,12 @@ impl OverlayRenderer {
             }
         });
 
-        SourceFrame { width, height, bgra }
+        let frame = Arc::new(SourceFrame { width, height, bgra });
+        if self.cache.len() >= 32 {
+            self.cache.clear();
+        }
+        self.cache.insert(key, frame.clone());
+        frame
     }
 }
 
@@ -611,7 +636,7 @@ fn compose_canvas(
                     let bg = hi.background.unwrap_or(0x16181F);
                     let card = overlays.render_card(&lines, 24.0, bg, 220);
                     let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
-                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx);
+                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false);
                 }
                 continue;
             }
@@ -629,7 +654,7 @@ fn compose_canvas(
                 if !recent.is_empty() {
                     let card = overlays.render_card(&recent, feed.size, 0x101218, 195);
                     let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
-                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx);
+                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false);
                 }
                 continue;
             }
@@ -641,7 +666,7 @@ fn compose_canvas(
                     }
                     let card = overlays.render_card(&lines, 26.0, 0x5B2ECC, 230);
                     let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
-                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx);
+                    blit_bgra(&mut canvas, out_w, out_h, &card, rect, [0.0, 0.0, 1.0, 1.0], opacity, &no_fx, false);
                 }
                 continue;
             }
@@ -678,8 +703,16 @@ fn compose_canvas(
             let (fitted, _) = contain(rect, crop.visible(native));
             (fitted, crop.uv(native))
         };
+        let source_opaque = matches!(
+            source.kind,
+            SourceKind::Display { .. }
+                | SourceKind::Window { .. }
+                | SourceKind::Camera { .. }
+                | SourceKind::Video { .. }
+                | SourceKind::Color { .. }
+        );
         let fx = PreparedFilters::from_effects(&source.effects, scale_x.min(scale_y));
-        blit_bgra(&mut canvas, out_w, out_h, &frame, dst_rect, uv, opacity, &fx);
+        blit_bgra(&mut canvas, out_w, out_h, &frame, dst_rect, uv, opacity, &fx, source_opaque);
     }
 
     canvas
@@ -687,7 +720,7 @@ fn compose_canvas(
 
 /// Copia y mezcla (alpha blend) una región recortada de `src` sobre `dst` en BGRA,
 /// aplicando filtros de `PreparedFilters` (chroma key, máscara SDF y borde) con
-/// ruta rápida `copy_from_slice` cuando la capa es opaca 1:1 y sin filtros.
+/// rutas rápidas sin ramas de alpha para capas opacas (1:1 y escaladas).
 #[allow(clippy::too_many_arguments)]
 fn blit_bgra(
     dst: &mut [u8],
@@ -698,6 +731,7 @@ fn blit_bgra(
     uv: [f32; 4],
     opacity: f32,
     filters: &PreparedFilters,
+    source_opaque: bool,
 ) {
     let (rx, ry, rw, rh) = rect;
     if rw < 1.0 || rh < 1.0 || src.width == 0 || src.height == 0 {
@@ -735,10 +769,9 @@ fn blit_bgra(
     // Ruta rápida 1:1 opaca sin filtros: copia directa por fila.
     let unit_scale = no_filters && (du - 1.0).abs() < 1e-4 && (dv - 1.0).abs() < 1e-4 && opaque_layer;
     let start_sx_off = sx_table[0];
-    let fast_row_copy = unit_scale
-        && start_sx_off + span_w * 4 <= src_stride
-        && src.bgra.get(3).copied() == Some(255)
-        && src.bgra.last().copied() == Some(255);
+    let fast_row_copy = unit_scale && source_opaque && start_sx_off + span_w * 4 <= src_stride;
+    // Ruta rápida escalada opaca sin filtros (caso común: 1080p/1440p -> 720p).
+    let fast_scaled_opaque = !fast_row_copy && no_filters && opaque_layer && source_opaque;
 
     for dy in y0..y1 {
         let sy = (src_v_start + ((dy as f32 + 0.5) - ry) * dv) as i32;
@@ -749,6 +782,15 @@ fn blit_bgra(
 
         if fast_row_copy {
             dst_row.copy_from_slice(&src_row[start_sx_off..start_sx_off + span_w * 4]);
+            continue;
+        }
+        if fast_scaled_opaque {
+            for (d_px, &sx_off) in dst_row.chunks_exact_mut(4).zip(&sx_table) {
+                d_px[0] = src_row[sx_off];
+                d_px[1] = src_row[sx_off + 1];
+                d_px[2] = src_row[sx_off + 2];
+                d_px[3] = 255;
+            }
             continue;
         }
 
@@ -811,11 +853,11 @@ mod tests {
         }
         let no_fx = PreparedFilters::from_effects(&Effects::default(), 1.0);
         let red = SourceFrame { width: 1, height: 1, bgra: vec![0, 0, 255, 255] };
-        blit_bgra(&mut canvas, 4, 4, &red, (0.0, 0.0, 4.0, 4.0), [0.0, 0.0, 1.0, 1.0], 1.0, &no_fx);
+        blit_bgra(&mut canvas, 4, 4, &red, (0.0, 0.0, 4.0, 4.0), [0.0, 0.0, 1.0, 1.0], 1.0, &no_fx, true);
         assert_eq!(&canvas[0..4], &[0, 0, 255, 255]);
 
         let blue_half = SourceFrame { width: 1, height: 1, bgra: vec![255, 0, 0, 255] };
-        blit_bgra(&mut canvas, 4, 4, &blue_half, (0.0, 0.0, 2.0, 2.0), [0.0, 0.0, 1.0, 1.0], 0.5, &no_fx);
+        blit_bgra(&mut canvas, 4, 4, &blue_half, (0.0, 0.0, 2.0, 2.0), [0.0, 0.0, 1.0, 1.0], 0.5, &no_fx, false);
         assert!(canvas[0] > 100 && canvas[2] > 100);
         assert_eq!(&canvas[8..12], &[0, 0, 255, 255]);
     }

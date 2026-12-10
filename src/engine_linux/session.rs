@@ -153,7 +153,7 @@ fn build_output_pipeline(config: &Config, allow_mic: bool, allow_system: bool) -
          caps=video/x-raw,format=BGRA,width={main_w},height={main_h},framerate={frame_rate}/1,pixel-aspect-ratio=1/1 \
          ! queue leaky=downstream max-size-buffers=2 \
          ! valve name=encoding_gate drop=true drop-mode=forward-sticky-events \
-         ! videoconvert ! videorate \
+         ! videoconvert n-threads=0 ! videorate \
          ! {main_caps} ! {main_enc} ! h264parse \
          ! video/x-h264,stream-format=avc,alignment=au \
          ! tee name=video_encoded allow-not-linked=true \
@@ -161,7 +161,7 @@ fn build_output_pipeline(config: &Config, allow_mic: bool, allow_system: bool) -
          caps=video/x-raw,format=BGRA,width={vert_w},height={vert_h},framerate={frame_rate}/1,pixel-aspect-ratio=1/1 \
          ! queue leaky=downstream max-size-buffers=2 \
          ! valve name=encoding_gate_vertical drop=true drop-mode=forward-sticky-events \
-         ! videoconvert ! videorate \
+         ! videoconvert n-threads=0 ! videorate \
          ! {vert_caps} ! {vert_enc} ! h264parse \
          ! video/x-h264,stream-format=avc,alignment=au \
          ! tee name=video_encoded_vertical allow-not-linked=true"
@@ -243,7 +243,14 @@ fn spawn_appsrc_feeder(
         while !stop.load(Ordering::Relaxed) {
             match frame_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(frame) => {
-                    let buffer = gst::Buffer::from_slice(frame.bgra.clone());
+                    let Ok(mut buffer) = gst::Buffer::with_size(frame.bgra.len()) else {
+                        continue;
+                    };
+                    if let Some(buf_mut) = buffer.get_mut()
+                        && let Ok(mut map) = buf_mut.map_writable()
+                    {
+                        map.copy_from_slice(&frame.bgra);
+                    }
                     if appsrc.push_buffer(buffer).is_err() {
                         break;
                     }

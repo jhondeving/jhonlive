@@ -259,7 +259,7 @@ fn drive_cdp(
             "format": "png",
             "maxWidth": width,
             "maxHeight": height,
-            "everyNthFrame": 1
+            "everyNthFrame": 2
         }),
     )?;
 

@@ -61,7 +61,7 @@ exclude = ["vendor"]
 gpui-pre = { path = "vendor/gpui-pre" }
 
 [profile.dev]
-opt-level = 1
+opt-level = 2
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
