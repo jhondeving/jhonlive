@@ -391,7 +391,7 @@ impl<'a> Outputs<'a> {
                 if let Some(mut old) = self.streams.remove(&id)
                     && let Some(mut b) = old.branch.take()
                 {
-                    b.remove(self.pipeline);
+                    b.remove(self.pipeline, true);
                 }
                 let result = Branch::connect(self.pipeline, Self::tee_for(canvas), Some((&server, &key)), None);
                 let entry = match result {
@@ -425,17 +425,21 @@ impl<'a> Outputs<'a> {
                 self.sync_stream_stats(0.0);
             }
             Control::Record { path, temp } if self.record.is_none() => {
-                let mut stats = self.shared.stats.lock();
+                // No mantener `stats.lock()` mientras GStreamer enlaza y sincroniza el bin.
                 match Branch::connect(self.pipeline, "video_encoded", None, Some(temp.path())) {
                     Ok(branch) => {
                         self.record = Some((path, temp, branch));
+                        let mut stats = self.shared.stats.lock();
                         stats.recording = true;
                         stats.record_secs = 0;
                         stats.record_bytes = 0;
                         stats.record_error = None;
                     }
-                    Err(error) => stats.record_error = Some(error.to_string()),
+                    Err(error) => {
+                        self.shared.stats.lock().record_error = Some(error.to_string());
+                    }
                 }
+                let _ = self.shared.preview_tx.try_send(());
             }
             Control::SaveReplay(path) => {
                 if let Err(err) = self.replay.save_mp4(&path) {
@@ -458,7 +462,7 @@ impl<'a> Outputs<'a> {
         if let Some(mut entry) = self.streams.remove(&id)
             && let Some(mut branch) = entry.branch.take()
         {
-            branch.remove(self.pipeline);
+            branch.remove(self.pipeline, true);
         }
         if self.streams.is_empty() {
             self.stream_started = None;
@@ -470,7 +474,7 @@ impl<'a> Outputs<'a> {
     fn stop_stream(&mut self) {
         for (_, mut entry) in self.streams.drain() {
             if let Some(mut branch) = entry.branch.take() {
-                branch.remove(self.pipeline);
+                branch.remove(self.pipeline, true);
             }
         }
         self.stream_started = None;
@@ -486,12 +490,22 @@ impl<'a> Outputs<'a> {
 
     async fn stop_record(&mut self) {
         if let Some((path, temp, mut branch)) = self.record.take() {
-            let finalized = branch.finalize().await;
-            branch.remove(self.pipeline);
-            let result = finalized.and_then(|()| linux::save_recording(&path, temp));
+            // Cierra primero la compuerta si no hay emisiones activas para cortar el flujo.
+            self.update_gate();
+            let pipeline = self.pipeline.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let finalized = branch.finalize_blocking();
+                branch.remove(&pipeline, finalized.is_err());
+                finalized.and_then(|()| linux::save_recording(&path, temp))
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow!("error cerrando grabación: {e}")));
+
             let mut stats = self.shared.stats.lock();
             stats.recording = false;
             stats.record_error = result.err().map(|error| format!("{error:#}"));
+            drop(stats);
+            let _ = self.shared.preview_tx.try_send(());
         }
         self.update_gate();
     }
@@ -637,7 +651,7 @@ impl<'a> Outputs<'a> {
                 {
                     if let Some(entry) = self.streams.get_mut(&failed_id) {
                         if let Some(mut branch) = entry.branch.take() {
-                            branch.remove(self.pipeline);
+                            branch.remove(self.pipeline, true);
                         }
                         entry.attempts = entry.attempts.saturating_add(1);
                         let wait = (2u64 << entry.attempts.min(3)).min(15);
@@ -648,7 +662,7 @@ impl<'a> Outputs<'a> {
                     self.update_gate();
                 } else if self.record.as_ref().is_some_and(|(_, _, branch)| in_branch(branch)) {
                     if let Some((_, _, mut branch)) = self.record.take() {
-                        branch.remove(self.pipeline);
+                        branch.remove(self.pipeline, true);
                     }
                     let mut stats = self.shared.stats.lock();
                     stats.recording = false;
@@ -800,7 +814,11 @@ impl Branch {
         let (mux, sink_name) = if recording { ("mp4mux", "filesink") } else { ("flvmux streamable=true", "rtmp2sink") };
         let video_pad = if recording { "video_0" } else { "video" };
         let audio_pad = if recording { "audio_0" } else { "audio" };
-        let queue = if recording { "queue" } else { "queue leaky=downstream" };
+        let queue = if recording {
+            "queue max-size-buffers=0 max-size-bytes=0 max-size-time=0"
+        } else {
+            "queue leaky=downstream"
+        };
         let mut description = format!(
             "{mux} name=mux ! {sink_name} name=sink sync=false async=false \
              {queue} name=video_input ! mux.{video_pad}"
@@ -840,11 +858,17 @@ impl Branch {
             if let Some(audio) = audio {
                 branch.link(audio, "audio_input", false)?;
             }
-            branch.link(pipeline.by_name(video_tee_name).context("falta el tee de vídeo")?, "video_input", true)?;
+            let video_tee = pipeline.by_name(video_tee_name).context("falta el tee de vídeo")?;
+            branch.link(video_tee.clone(), "video_input", true)?;
+            // Solicita un keyframe inmediato al codificador para que la grabación/emisión arranque al instante.
+            let fku = gst::event::CustomUpstream::new(
+                gst::Structure::builder("GstForceKeyUnit").field("all-headers", true).build(),
+            );
+            let _ = video_tee.send_event(fku);
             Ok::<(), anyhow::Error>(())
         })();
         if let Err(error) = result {
-            branch.remove(pipeline);
+            branch.remove(pipeline, true);
             return Err(error);
         }
         Ok(branch)
@@ -875,35 +899,64 @@ impl Branch {
         Ok(())
     }
 
+    /// Desconecta de forma segura cada pad del `tee` usando un probe `IDLE`
+    /// para evitar deadlocks con `gst_tee_chain` cuando hay tráfico activo.
     fn disconnect(&mut self) -> Vec<gst::Pad> {
         self.inputs
             .drain(..)
             .map(|(tee, output, input)| {
-                let _ = output.unlink(&input);
+                let detached = Arc::new(AtomicBool::new(false));
+                let flag = detached.clone();
+                let out_pad = output.clone();
+                let in_pad = input.clone();
+                let probe_id = output.add_probe(gst::PadProbeType::IDLE, move |_, _| {
+                    let _ = out_pad.unlink(&in_pad);
+                    flag.store(true, Ordering::Release);
+                    gst::PadProbeReturn::Remove
+                });
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while !detached.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if !detached.load(Ordering::Acquire) {
+                    if let Some(id) = probe_id {
+                        output.remove_probe(id);
+                    }
+                    let _ = output.unlink(&input);
+                }
                 tee.release_request_pad(&output);
                 input
             })
             .collect()
     }
 
-    async fn finalize(&mut self) -> Result<()> {
+    fn finalize_blocking(&mut self) -> Result<()> {
         let inputs = self.disconnect();
         ensure!(self.has_video.load(Ordering::Acquire), "{}", tr("No llegó vídeo al MP4.", "No video reached the MP4."));
         for input in inputs {
             ensure!(input.send_event(gst::event::Eos::new()), "{}", tr("No se pudo cerrar una pista MP4.", "Could not close an MP4 track."));
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !self.eos.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.eos.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                bail!("{}", tr("El MP4 no terminó de cerrarse.", "The MP4 did not finish closing."));
             }
-        })
-        .await
-        .context(tr("El MP4 no terminó de cerrarse.", "The MP4 did not finish closing."))?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
         Ok(())
     }
 
-    fn remove(&mut self, pipeline: &gst::Pipeline) {
-        self.disconnect();
+    fn remove(&mut self, pipeline: &gst::Pipeline, force_flush: bool) {
+        let _ = self.disconnect();
+        if force_flush {
+            for name in ["video_input", "audio_input"] {
+                if let Some(pad) = self.bin.by_name(name).and_then(|e| e.static_pad("sink")) {
+                    let _ = pad.send_event(gst::event::FlushStart::new());
+                    let _ = pad.send_event(gst::event::FlushStop::new(false));
+                }
+            }
+        }
+        self.bin.set_locked_state(true);
         let _ = self.bin.set_state(gst::State::Null);
         let _ = pipeline.remove(&self.bin);
     }
@@ -941,13 +994,13 @@ mod tests {
                 gst::PadProbeReturn::Ok
             });
             tokio::time::sleep(Duration::from_millis(750)).await;
-            first.finalize().await?;
-            first.remove(&pipeline);
+            first.finalize_blocking()?;
+            first.remove(&pipeline, false);
             let previous = frames.load(Ordering::Relaxed);
             tokio::time::sleep(Duration::from_millis(500)).await;
             ensure!(frames.load(Ordering::Relaxed) > previous, "second branch stopped receiving video");
-            second.finalize().await?;
-            second.remove(&pipeline);
+            second.finalize_blocking()?;
+            second.remove(&pipeline, false);
             for path in [&first_file, &second_file] {
                 let mp4 = std::fs::read(path)?;
                 for tag in [b"moov", b"avc1", b"mp4a"] {
@@ -958,6 +1011,75 @@ mod tests {
         }
         .await;
         let _ = pipeline.set_state(gst::State::Null);
+        result
+    }
+
+    #[tokio::test]
+    async fn real_output_pipeline_starts_and_stops_recording_without_hanging() -> Result<()> {
+        gst::init()?;
+        let mut config = Config::default();
+        config.video.width = 640;
+        config.video.height = 360;
+        config.video.fps = 30;
+        let pipeline = build_output_pipeline(&config, false, false)?;
+        let main_src = pipeline
+            .by_name("video_src")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSrc>()
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_feeder = stop.clone();
+        let feeder = std::thread::spawn(move || {
+            let frame_bytes = vec![64u8; 640 * 360 * 4];
+            while !stop_feeder.load(Ordering::Relaxed) {
+                if let Ok(mut buf) = gst::Buffer::with_size(frame_bytes.len()) {
+                    if let Some(m) = buf.get_mut()
+                        && let Ok(mut map) = m.map_writable()
+                    {
+                        map.copy_from_slice(&frame_bytes);
+                    }
+                    if main_src.push_buffer(buf).is_err() {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(33));
+            }
+            let _ = main_src.end_of_stream();
+        });
+
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("rec.mp4");
+        pipeline.set_state(gst::State::Playing)?;
+
+        let result = async {
+            let mut branch = Branch::connect(&pipeline, "video_encoded", None, Some(&file))?;
+            pipeline.by_name("encoding_gate").unwrap().set_property("drop", false);
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            pipeline.by_name("encoding_gate").unwrap().set_property("drop", true);
+
+            let pipe_clone = pipeline.clone();
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                tokio::task::spawn_blocking(move || {
+                    let res = branch.finalize_blocking();
+                    branch.remove(&pipe_clone, res.is_err());
+                    res
+                }),
+            )
+            .await
+            .context("timeout al detener grabación (posible deadlock)")???;
+
+            let mp4 = std::fs::read(&file)?;
+            for tag in [b"moov", b"avc1"] {
+                ensure!(mp4.windows(tag.len()).any(|w| w == tag), "falta {tag:?} en el MP4 grabado");
+            }
+            Ok(())
+        }
+        .await;
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = pipeline.set_state(gst::State::Null);
+        let _ = feeder.join();
         result
     }
 }
