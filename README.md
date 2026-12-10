@@ -113,6 +113,15 @@ still macOS features.
 Use `./target/debug/midulive --import-obs --dry-run [--obs-dir <path>]` for
 a read-only OBS import preview; it does not inspect media files or detect devices.
 
+#### TikTok LIVE on Linux (manual RTMP/RTMPS)
+
+1. Open **Settings → Stream → TikTok** and click **Open TikTok LIVE Center** (`https://livecenter.tiktok.com/producer`).
+2. Sign in to TikTok. If your account offers streaming with external software (RTMP), copy the **Server URL** and **Stream key** and paste them into Midulive.
+3. Enable TikTok (you can optionally select the **Vertical** canvas if vertical output is enabled in **Settings → Video**) and start streaming.
+4. While streaming, Midulive shows **Sending video** (`Enviando vídeo`): delivering RTMP packets does not guarantee the broadcast is public yet—if TikTok asks you to confirm going live on its web page, confirm it there.
+
+> **Important:** Having permission to go LIVE from the TikTok mobile app does **not** guarantee RTMP / external software access. Midulive cannot infer account eligibility from empty URL/key fields, and this manual RTMP workflow requires no TikTok developer app, no backend, and no Linux system changes.
+
 ## Thanks
 
 To [OBS Studio](https://obsproject.com) and everyone who has built it over the years. For more than a decade they have made live streaming free and open for everyone, and their work is the bar every streaming app is measured against. Midulive is an independent project that shares no code with OBS Studio, but it owes a lot to the path they opened. Thank you.

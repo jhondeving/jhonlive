@@ -413,12 +413,12 @@ impl<'a> Outputs<'a> {
                     Err(error) => StreamEntry {
                         canvas,
                         server,
-                        key,
+                        key: key.clone(),
                         branch: None,
                         sent_bytes: 0,
                         attempts: 1,
                         next_retry: Some(Instant::now() + Duration::from_secs(2)),
-                        last_error: error.to_string(),
+                        last_error: sanitize_stream_error(&error.to_string(), &key),
                     },
                 };
                 self.streams.insert(id, entry);
@@ -577,7 +577,7 @@ impl<'a> Outputs<'a> {
                         entry.attempts = entry.attempts.saturating_add(1);
                         let wait = (2u64 << entry.attempts.min(3)).min(15);
                         entry.next_retry = Some(Instant::now() + Duration::from_secs(wait));
-                        entry.last_error = err.to_string();
+                        entry.last_error = sanitize_stream_error(&err.to_string(), &entry.key);
                     }
                 }
             }
@@ -656,7 +656,7 @@ impl<'a> Outputs<'a> {
                         entry.attempts = entry.attempts.saturating_add(1);
                         let wait = (2u64 << entry.attempts.min(3)).min(15);
                         entry.next_retry = Some(Instant::now() + Duration::from_secs(wait));
-                        entry.last_error = err.error().to_string();
+                        entry.last_error = sanitize_stream_error(&err.error().to_string(), &entry.key);
                     }
                     self.sync_stream_stats(0.0);
                     self.update_gate();
@@ -706,6 +706,16 @@ impl<'a> Outputs<'a> {
             _ => (),
         }
         Ok(false)
+    }
+}
+
+/// Elimina cualquier aparición de la clave de emisión en mensajes de error de GStreamer.
+fn sanitize_stream_error(message: &str, key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        message.to_string()
+    } else {
+        message.replace(trimmed, "[clave oculta]")
     }
 }
 
@@ -965,6 +975,7 @@ impl Branch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Platform;
 
     #[tokio::test]
     async fn removing_a_recording_branch_keeps_the_other_output_running() -> Result<()> {
@@ -1081,5 +1092,72 @@ mod tests {
         let _ = pipeline.set_state(gst::State::Null);
         let _ = feeder.join();
         result
+    }
+
+    #[test]
+    fn tiktok_stream_validation_and_key_sanitization() {
+        let cfg = Config::default();
+        let mut tiktok = cfg.destinations.iter().find(|d| d.platform == Platform::TikTok).unwrap().clone();
+        let secret = "tiktok-fictitious-key-999";
+
+        // Sin URL ni clave -> rechazado.
+        assert!(Worker::destination_command(&tiktok, &cfg).is_err());
+
+        // URL inválida -> rechazado.
+        tiktok.server = "http://127.0.0.1:1935/live".into();
+        tiktok.key = secret.into();
+        assert!(Worker::destination_command(&tiktok, &cfg).is_err());
+
+        // Clave vacía -> rechazado.
+        tiktok.server = "rtmp://127.0.0.1:1935/live".into();
+        tiktok.key.clear();
+        assert!(Worker::destination_command(&tiktok, &cfg).is_err());
+
+        // Válido -> aceptado y el sanitizador oculta la clave en cualquier error.
+        tiktok.key = secret.into();
+        let cmd = Worker::destination_command(&tiktok, &cfg).expect("destino TikTok RTMP válido");
+        assert!(matches!(cmd, Control::Stream { .. }));
+        let sanitized = sanitize_stream_error(&format!("rtmp2sink error on stream {secret}"), secret);
+        assert!(!sanitized.contains(secret));
+        assert!(sanitized.contains("[clave oculta]"));
+    }
+
+    #[tokio::test]
+    async fn local_rtmp_loopback_receives_handshake_from_tiktok_destination() -> Result<()> {
+        gst::init()?;
+        if gst::ElementFactory::find("rtmp2sink").is_none() || gst::ElementFactory::find("flvmux").is_none() {
+            return Ok(());
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        listener.set_nonblocking(false)?;
+
+        let handshake_rx = std::thread::spawn(move || -> bool {
+            use std::io::Read;
+            let Ok((mut stream, _)) = listener.accept() else { return false };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut c0 = [0u8; 1];
+            // RTMP handshake inicia con byte C0 = 0x03.
+            stream.read_exact(&mut c0).is_ok() && c0[0] == 0x03
+        });
+
+        let pipeline = gst::parse::launch(
+            "videotestsrc is-live=true ! video/x-raw,format=I420,width=160,height=90,framerate=30/1 \
+             ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 \
+             ! h264parse ! video/x-h264,stream-format=avc,alignment=au ! tee name=video_encoded allow-not-linked=true",
+        )?
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+
+        let url = crate::rtmp_url::validate_server(&format!("rtmp://127.0.0.1:{port}/live"))?;
+        pipeline.set_state(gst::State::Playing)?;
+        let mut branch = Branch::connect(&pipeline, "video_encoded", Some((&url, "dummy_tiktok_key")), None)?;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        branch.remove(&pipeline, true);
+        let _ = pipeline.set_state(gst::State::Null);
+
+        let got_rtmp_c0 = handshake_rx.join().unwrap_or(false);
+        ensure!(got_rtmp_c0, "rtmp2sink no envió el handshake RTMP (C0=0x03) al servidor loopback local");
+        Ok(())
     }
 }

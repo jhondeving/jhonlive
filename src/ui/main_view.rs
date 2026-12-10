@@ -1508,7 +1508,7 @@ impl MainView {
         }
     }
 
-    fn dest_stats(&self, id: u64) -> Option<&DestStats> {
+    pub(super) fn dest_stats(&self, id: u64) -> Option<&DestStats> {
         self.stats.dests.iter().find(|d| d.id == id)
     }
 }
@@ -3681,9 +3681,22 @@ impl Dock {
                     String::new()
                 };
                 // En modo prueba Twitch recibe la emisión pero no la publica.
-                let on_air =
-                    if dest.test_mode() { tr("Prueba (no público)", "Test (not public)") } else { tr("En vivo", "Live") };
+                // En TikTok, enviar vídeo por RTMP no demuestra que el LIVE ya sea público.
+                let on_air = if dest.test_mode() {
+                    tr("Prueba (no público)", "Test (not public)")
+                } else if dest.platform == Platform::TikTok {
+                    tr("Enviando vídeo", "Sending video")
+                } else {
+                    tr("En vivo", "Live")
+                };
                 let live = format!("{on_air} · {} kbps{dropped}", s.kbps);
+                let tiktok_note = (dest.platform == Platform::TikTok).then(|| {
+                    tr(
+                        "Midulive está enviando vídeo por RTMP. Esto no confirma que el LIVE ya sea público; si TikTok pide confirmarlo, hazlo en TikTok LIVE Center.",
+                        "Midulive is sending RTMP video. This does not confirm the LIVE is public yet; if TikTok asks to confirm, do it in TikTok LIVE Center.",
+                    )
+                    .to_string()
+                });
                 match enhanced_state {
                     Some(EnhancedState::Active { summary, warning }) => (
                         format!("{on_air} · Enhanced · {} kbps{dropped}", s.kbps),
@@ -3701,7 +3714,7 @@ impl Dock {
                             "Enhanced Broadcasting unavailable ({reason}). Twitch gets the regular stream."
                         )),
                     ),
-                    _ => (live, palette::ok(), None),
+                    _ => (live, palette::ok(), tiktok_note),
                 }
             }
             Some((_, DestState::Connecting)) if enhanced_state == Some(EnhancedState::Preparing) => {
@@ -3716,7 +3729,22 @@ impl Dock {
             Some((_, DestState::Failed(error))) => ("Error".into(), palette::live(), Some(error)),
             Some((_, DestState::Stopped)) => (tr("Detenido", "Stopped").into(), theme.muted_foreground, None),
             None if !dest.is_configured() => {
-                (tr("Falta la clave de emisión", "Stream key missing").into(), theme.muted_foreground, None)
+                if dest.platform == Platform::TikTok {
+                    let hint = dest.validation_error().unwrap_or_else(|| {
+                        tr(
+                            "Abre Ajustes → Emisión → TikTok y comprueba en TikTok LIVE Center si tu cuenta ofrece emisión con software externo (RTMP).",
+                            "Open Settings → Stream → TikTok and check TikTok LIVE Center to see if your account offers external software (RTMP) streaming.",
+                        )
+                        .to_string()
+                    });
+                    (tr("Sin configurar", "Not set up").into(), theme.muted_foreground, Some(hint))
+                } else {
+                    (
+                        dest.validation_error().unwrap_or_else(|| tr("Falta la clave de emisión", "Stream key missing").into()),
+                        theme.muted_foreground,
+                        None,
+                    )
+                }
             }
             None if hevc_unsupported && dest.enabled => {
                 (tr("No admite HEVC: usa H.264", "No HEVC support: use H.264").into(), palette::warn(), None)
@@ -3739,7 +3767,16 @@ impl Dock {
                 None,
             ),
             None => (
-                if dest.enabled { tr("Listo", "Ready") } else { tr("Desactivado", "Disabled") }.into(),
+                if dest.enabled {
+                    if dest.platform == Platform::TikTok {
+                        tr("Listo para enviar", "Ready to send")
+                    } else {
+                        tr("Listo", "Ready")
+                    }
+                } else {
+                    tr("Desactivado", "Disabled")
+                }
+                .into(),
                 theme.muted_foreground,
                 None,
             ),

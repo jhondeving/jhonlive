@@ -1,7 +1,7 @@
 //! Análisis de destinos RTMP/RTMPS para el motor y el importador de OBS.
 
 use crate::i18n::tr;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtmpUrl {
@@ -36,6 +36,30 @@ pub fn parse_url(server: &str) -> Result<RtmpUrl> {
     let scheme = if tls { "rtmps" } else { "rtmp" };
     let tc_url = format!("{scheme}://{host}:{port}/{app}");
     Ok(RtmpUrl { tls, host, port, app, tc_url })
+}
+
+/// Valida una URL de servidor RTMP/RTMPS lista para emitir: exige esquema válido,
+/// servidor, puerto no nulo, ruta de aplicación y ausencia de credenciales/espacios.
+pub fn validate_server(server: &str) -> Result<RtmpUrl> {
+    let trimmed = server.trim();
+    let parsed = parse_url(trimmed)?;
+    ensure!(
+        !parsed.app.is_empty() && parsed.port != 0,
+        "{}",
+        tr(
+            "Indica el servidor RTMP y su aplicación, por ejemplo rtmps://servidor/app",
+            "Include the RTMP server and application, e.g. rtmps://server/app"
+        )
+    );
+    ensure!(
+        !trimmed.contains(['@', '?', '#']) && !trimmed.chars().any(char::is_whitespace),
+        "{}",
+        tr(
+            "La URL debe contener sólo el servidor y la aplicación",
+            "The URL must contain only the server and application"
+        )
+    );
+    Ok(parsed)
 }
 
 #[cfg(test)]

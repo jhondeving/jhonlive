@@ -19,7 +19,8 @@ use gstreamer_video::{VideoFormat, VideoMeta};
 use tokio::{signal::unix::{SignalKind, signal}, sync::oneshot};
 
 use crate::config::{Config, EncoderKind};
-use crate::rtmp_url::{RtmpUrl, parse_url};
+use crate::i18n::tr;
+use crate::rtmp_url::{RtmpUrl, validate_server};
 
 const USAGE: &str = "\
 Uso de Midulive en Linux:
@@ -141,14 +142,9 @@ fn stream_output(server: &str) -> Result<Output> {
 }
 
 pub(crate) fn stream_parts(server: &str, key: &str) -> Result<(RtmpUrl, String)> {
-    let parsed = parse_url(server)?;
-    ensure!(!parsed.app.is_empty() && parsed.port != 0, "indica el servidor RTMP y su aplicación, por ejemplo rtmp://localhost/live");
-    ensure!(
-        !server.trim().contains(['@', '?', '#']) && !server.trim().chars().any(char::is_whitespace),
-        "la URL debe contener sólo el servidor y la aplicación"
-    );
+    let parsed = validate_server(server)?;
     let key = key.trim();
-    ensure!(!key.is_empty(), "falta la clave de emisión");
+    ensure!(!key.is_empty(), "{}", tr("Falta la clave de emisión", "Stream key missing"));
     Ok((parsed, key.to_owned()))
 }
 
@@ -868,6 +864,7 @@ fn output_error(message: &gst::Message, streaming: bool) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rtmp_url::parse_url;
 
     #[test]
     #[ignore = "requiere un portal de captura en el bus de sesión"]

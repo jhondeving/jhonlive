@@ -87,8 +87,8 @@ impl Platform {
                 "Instagram web → Create → Live video → Stream key",
             ),
             Platform::TikTok => tr(
-                "TikTok LIVE Studio / LIVE Producer → URL del servidor y clave (requiere acceso RTMP)",
-                "TikTok LIVE Studio / LIVE Producer → Server URL and key (requires RTMP access)",
+                "Inicia sesión en TikTok. Si tu cuenta ofrece emisión con software externo, copia la URL del servidor y la clave. Pégalas aquí, activa TikTok e inicia la emisión. Si TikTok te pide confirmar el LIVE en su web, hazlo allí.",
+                "Sign in to TikTok. If your account offers streaming with external software, copy the server URL and stream key. Paste them here, turn on TikTok, and start streaming. If TikTok asks you to confirm the LIVE on its website, do it there.",
             ),
             Platform::X => tr(
                 "Media Studio → Producer → Sources → RTMP (requiere Premium)",
@@ -230,7 +230,27 @@ impl Destination {
     }
 
     pub fn is_configured(&self) -> bool {
-        !self.server.trim().is_empty() && !self.key.trim().is_empty()
+        crate::rtmp_url::validate_server(&self.server).is_ok() && !self.key.trim().is_empty()
+    }
+
+    /// Devuelve el error de validación cuando el destino está a medio configurar
+    /// o tiene una URL RTMP/RTMPS inválida (nunca expone la clave).
+    pub fn validation_error(&self) -> Option<String> {
+        let server = self.server.trim();
+        let key = self.key.trim();
+        if server.is_empty() && key.is_empty() {
+            return None;
+        }
+        if server.is_empty() {
+            return Some(tr("Falta la URL del servidor RTMP o RTMPS.", "RTMP or RTMPS server URL is missing.").into());
+        }
+        if let Err(err) = crate::rtmp_url::validate_server(server) {
+            return Some(err.to_string());
+        }
+        if key.is_empty() {
+            return Some(tr("Falta la clave de emisión.", "Stream key is missing.").into());
+        }
+        None
     }
 
     /// Puesto a propósito en el lienzo vertical sin que su plataforma lo sea
@@ -2581,5 +2601,73 @@ mod countdown_tests {
         old.save_seq(old_seq).unwrap();
         let loaded = Config::load();
         assert_eq!(loaded.scenes[0].name, "Nueva");
+    }
+
+    #[core::prelude::v1::test]
+    fn tiktok_destination_validation_save_reload_and_other_platforms() {
+        let dir = tempfile::tempdir().unwrap();
+        use_test_dir(dir.path().to_path_buf());
+
+        assert_eq!(Platform::TikTok.default_server(), "");
+        assert_eq!(Platform::TikTok.live_page(), Some("https://livecenter.tiktok.com/producer"));
+
+        let mut cfg = Config::default();
+        let tiktok = cfg.destinations.iter_mut().find(|d| d.platform == Platform::TikTok).unwrap();
+        assert!(!tiktok.is_configured());
+        assert_eq!(tiktok.validation_error(), None, "campos vacíos no muestran error todavía");
+
+        // Rechaza URL inválida y nunca filtra la clave en el error.
+        let secret = "stream-test-secret-xyz987";
+        tiktok.server = "https://push.tiktok.example/live".into();
+        tiktok.key = secret.into();
+        assert!(!tiktok.is_configured());
+        let err = tiktok.validation_error().expect("debe rechazar https://");
+        assert!(!err.contains(secret), "el error nunca debe exponer la clave");
+
+        // Rechaza URL sin aplicación o clave vacía.
+        tiktok.server = "rtmps://push.tiktok.example:443".into();
+        assert!(!tiktok.is_configured());
+        assert!(tiktok.validation_error().is_some());
+
+        tiktok.server = "rtmps://push.tiktok.example:443/game".into();
+        tiktok.key.clear();
+        assert!(!tiktok.is_configured());
+        assert!(tiktok.validation_error().is_some());
+
+        // URL y clave válidas: se configura, guarda y recarga correctamente.
+        tiktok.key = secret.into();
+        tiktok.enabled = true;
+        assert!(tiktok.is_configured());
+        assert_eq!(tiktok.validation_error(), None);
+
+        // El lienzo vertical se respeta cuando está activo, sin obligarlo cuando está apagado.
+        let tiktok_snap = tiktok.clone();
+        cfg.vertical.enabled = false;
+        assert_eq!(cfg.dest_canvas(&tiktok_snap), Canvas::Main);
+        cfg.vertical.enabled = true;
+        assert_eq!(cfg.dest_canvas(&tiktok_snap), Canvas::Vertical);
+
+        // Twitch, YouTube y RTMP personalizado siguen funcionando sin regresiones.
+        let twitch = cfg.destinations.iter_mut().find(|d| d.platform == Platform::Twitch).unwrap();
+        twitch.key = "live_twitch_dummy".into();
+        assert!(twitch.is_configured());
+
+        let yt = cfg.destinations.iter_mut().find(|d| d.platform == Platform::YouTube).unwrap();
+        yt.key = "yt_dummy_key".into();
+        assert!(yt.is_configured());
+
+        let mut custom = Destination::new(Platform::Custom);
+        custom.server = "rtmp://127.0.0.1:1935/live".into();
+        custom.key = "custom_dummy".into();
+        assert!(custom.is_configured());
+        cfg.destinations.push(custom);
+
+        cfg.save().unwrap();
+        let reloaded = Config::load();
+        let reloaded_tt = reloaded.destinations.iter().find(|d| d.platform == Platform::TikTok).unwrap();
+        assert_eq!(reloaded_tt.server, "rtmps://push.tiktok.example:443/game");
+        assert_eq!(reloaded_tt.key, secret);
+        assert!(reloaded_tt.enabled);
+        assert!(reloaded_tt.is_configured());
     }
 }

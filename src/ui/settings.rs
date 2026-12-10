@@ -583,6 +583,23 @@ impl SettingsView {
             let named = custom || extra;
             // En YouTube la clave elige el directo programado: se puede cambiar siempre.
             let key_from_account = linked && twitch_connected;
+            let is_tiktok = dest.platform == Platform::TikTok;
+            let sending_video = m.dest_stats(id).and_then(|s| s.state.as_ref()) == Some(&crate::engine::DestState::Live);
+            let validation_error = dest.validation_error();
+            let tiktok_empty = is_tiktok && dest.server.trim().is_empty() && dest.key.trim().is_empty();
+            let (status_badge, status_color) = if is_tiktok {
+                if sending_video {
+                    (Some(tr("Enviando vídeo", "Sending video")), palette::ok())
+                } else if dest.is_configured() {
+                    (Some(tr("Listo para enviar", "Ready to send")), theme.muted_foreground)
+                } else {
+                    (Some(tr("Sin configurar", "Not set up")), theme.muted_foreground)
+                }
+            } else if !dest.is_configured() {
+                (Some(tr("Sin configurar", "Not set up")), theme.muted_foreground)
+            } else {
+                (None, theme.muted_foreground)
+            };
             Some(
                 v_flex()
                     .gap_2()
@@ -597,8 +614,8 @@ impl SettingsView {
                             .child(super::platform_logo(dest.platform, theme.muted_foreground))
                             .child(div().text_sm().font_semibold().child(if extra { dest.name.clone() } else { dest.platform.label().to_string() }))
                             .child(div().flex_1())
-                            .when(!dest.is_configured(), |el| {
-                                el.child(div().text_xs().text_color(theme.muted_foreground).child(tr("Sin configurar", "Not set up")))
+                            .when_some(status_badge, |el, label| {
+                                el.child(div().text_xs().text_color(status_color).child(label))
                             })
                             .child(
                                 Switch::new(("settings-dest", ix))
@@ -676,10 +693,37 @@ impl SettingsView {
                                 )),
                         )
                     })
+                    .when(is_tiktok, |el| {
+                        let url = Platform::TikTok.live_page().unwrap_or("https://livecenter.tiktok.com/producer");
+                        el.child(
+                            h_flex().gap_2().child(
+                                Button::new(("open-tiktok-live-center", ix))
+                                    .outline()
+                                    .xsmall()
+                                    .icon(IconName::ExternalLink)
+                                    .label(tr("Abrir TikTok LIVE Center", "Open TikTok LIVE Center"))
+                                    .on_click(move |_, _, cx| cx.open_url(url)),
+                            ),
+                        )
+                    })
                     .when(named, |el| el.child(Input::new(&inputs.name).small()))
                     .child(Input::new(&inputs.server).small())
                     .when(!key_from_account, |el| el.child(Input::new(&inputs.key).small().mask_toggle()))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(dest.platform.hint())),
+                    .when_some(validation_error, |el, err| {
+                        el.child(div().text_xs().text_color(palette::warn()).child(err))
+                    })
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(dest.platform.hint()))
+                    .when(tiktok_empty, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(tr(
+                                    "¿No ves la URL y la clave? Abre TikTok LIVE Center y comprueba si tu cuenta muestra la opción de emisión con software externo (RTMP). Midulive no puede saber si tu cuenta es elegible solo porque estos campos estén vacíos.",
+                                    "Don't see a server URL and stream key? Open TikTok LIVE Center and check whether your account shows external software (RTMP) streaming. Midulive cannot tell if your account is eligible just because these fields are empty.",
+                                )),
+                        )
+                    }),
             )
         });
         v_flex()
@@ -729,10 +773,17 @@ impl SettingsView {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(tr(
-                        "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
-                        "Keys are stored only on this Mac (file with 600 permissions).",
-                    )),
+                    .child(if cfg!(target_os = "macos") {
+                        tr(
+                            "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
+                            "Keys are stored only on this Mac (file with 600 permissions).",
+                        )
+                    } else {
+                        tr(
+                            "Las claves se guardan sólo en este equipo (archivo con permisos 600).",
+                            "Keys are stored only on this computer (file with 600 permissions).",
+                        )
+                    }),
             )
     }
 
