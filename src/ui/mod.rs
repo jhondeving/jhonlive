@@ -3,6 +3,7 @@
 mod about;
 mod clipboard;
 mod dialogs;
+#[cfg(target_os = "macos")]
 mod gpu;
 mod history;
 mod main_view;
@@ -13,12 +14,36 @@ mod chat;
 mod live_panel;
 mod twitch;
 mod youtube;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod mouse_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod ui_tests;
 
+#[cfg(all(test, target_os = "linux"))]
+mod linux_ui_tests {
+    use super::{apply_theme, bind_keys, main_view};
+    use crate::config::Config;
+    use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+
+    #[gpui_kit::test]
+    fn shared_window_draws_without_opening_the_capture_portal(cx: &mut TestAppContext) {
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_theme(cx);
+            bind_keys(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| main_view::Shell::new(Config::default(), window, cx))
+            })
+        }).expect("abrir la ventana compartida");
+        cx.update_window(handle, |_, window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        }).unwrap();
+    }
+}
+
 use crate::config::{Config, Platform};
+#[cfg(target_os = "macos")]
 use crate::i18n::tr;
 use gpui_kit::component::{Icon, Sizable as _, Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
@@ -199,92 +224,109 @@ pub mod palette {
     use gpui_kit::{Hsla, rgb};
 
     pub fn live() -> Hsla {
-        rgb(0xFF3B4E).into()
+        rgb(0xE84552).into()
     }
     pub fn ok() -> Hsla {
         rgb(0x34D399).into()
     }
     pub fn warn() -> Hsla {
-        rgb(0xFBBF24).into()
+        rgb(0xF5C451).into()
     }
     pub fn panel() -> Hsla {
-        rgb(0x15171C).into()
+        rgb(0x121216).into()
     }
     #[allow(dead_code)]
     pub fn panel_header() -> Hsla {
-        rgb(0x1A1D23).into()
+        rgb(0x16161B).into()
     }
     pub fn row_hover() -> Hsla {
-        rgb(0x1F232B).into()
+        rgb(0x1A1920).into()
     }
     pub fn row_selected() -> Hsla {
-        rgb(0x2A2550).into()
+        rgb(0x262115).into()
     }
     pub fn stage() -> Hsla {
-        rgb(0x08090B).into()
+        rgb(0x070709).into()
     }
     pub fn accent() -> Hsla {
-        rgb(0x7C6CFF).into()
+        rgb(0xD4AF37).into()
     }
 }
 
 fn apply_theme(cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    let ui_font: SharedString = {
+        let available = cx.text_system().all_font_names();
+        ["Noto Sans", "Inter", "Cantarell", "Ubuntu", "DejaVu Sans", "Liberation Sans"]
+            .into_iter()
+            .find(|name| available.iter().any(|font| font == name))
+            .unwrap_or("sans-serif")
+            .into()
+    };
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |t| {
-        t.background = rgb(0x0E0F13).into();
-        t.foreground = rgb(0xE6E8EE).into();
-        t.border = rgb(0x24272F).into();
-        t.input = rgb(0x2C303A).into();
-        t.muted = rgb(0x1C1F26).into();
-        t.muted_foreground = rgb(0x8B93A7).into();
+        #[cfg(target_os = "linux")]
+        {
+            t.font_family = ui_font;
+        }
+        t.background = rgb(0x0B0B0E).into();
+        t.foreground = rgb(0xF3EFE6).into();
+        t.border = rgb(0x24221F).into();
+        t.input = rgb(0x262421).into();
+        t.muted = rgb(0x18181E).into();
+        t.muted_foreground = rgb(0x9A9486).into();
         t.primary = palette::accent();
-        t.primary_hover = rgb(0x8F81FF).into();
-        t.primary_active = rgb(0x6A5AF0).into();
-        t.primary_foreground = rgb(0xFFFFFF).into();
+        t.primary_hover = rgb(0xE4C35A).into();
+        t.primary_active = rgb(0xB89225).into();
+        t.primary_foreground = rgb(0x0B0B0E).into();
         t.ring = palette::accent();
         t.button_primary = palette::accent();
-        t.button_primary_hover = rgb(0x8F81FF).into();
-        t.button_primary_active = rgb(0x6A5AF0).into();
-        t.button_primary_foreground = rgb(0xFFFFFF).into();
+        t.button_primary_hover = rgb(0xE4C35A).into();
+        t.button_primary_active = rgb(0xB89225).into();
+        t.button_primary_foreground = rgb(0x0B0B0E).into();
         t.button_danger = palette::live();
-        t.button_danger_hover = rgb(0xFF5A6A).into();
-        t.button_danger_active = rgb(0xE5303F).into();
+        t.button_danger_hover = rgb(0xF25C68).into();
+        t.button_danger_active = rgb(0xCC3340).into();
         t.button_danger_foreground = rgb(0xFFFFFF).into();
-        t.secondary = rgb(0x1F232B).into();
-        t.secondary_hover = rgb(0x272C36).into();
-        t.secondary_active = rgb(0x2E3440).into();
-        t.popover = rgb(0x181B21).into();
-        t.title_bar = rgb(0x111318).into();
-        t.title_bar_border = rgb(0x24272F).into();
+        t.secondary = rgb(0x1B1B22).into();
+        t.secondary_hover = rgb(0x23232C).into();
+        t.secondary_active = rgb(0x2A2A35).into();
+        t.popover = rgb(0x15151A).into();
+        t.title_bar = rgb(0x0E0E12).into();
+        t.title_bar_border = rgb(0x24221F).into();
         t.danger = palette::live();
-        t.danger_hover = rgb(0xFF5A6A).into();
-        t.danger_active = rgb(0xE5303F).into();
+        t.danger_hover = rgb(0xF25C68).into();
+        t.danger_active = rgb(0xCC3340).into();
         t.slider_bar = palette::accent();
-        t.radius = px(6.);
-        t.radius_lg = px(10.);
+        t.radius = px(8.);
+        t.radius_lg = px(12.);
         t.font_size = px(13.);
     });
 }
 
 fn bind_keys(cx: &mut App) {
+    let bind = |keystrokes: &str, action: Box<dyn Action>, context: Option<&str>| {
+        let predicate = context.map(|c| KeyBindingContextPredicate::parse(c).unwrap().into());
+        KeyBinding::load(keystrokes, action, predicate, false, None, cx).unwrap()
+    };
     cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-shift-s", ToggleStream, None),
-        KeyBinding::new("cmd-shift-r", ToggleRecord, None),
-        KeyBinding::new("cmd-1", Scene1, None),
-        KeyBinding::new("cmd-2", Scene2, None),
-        KeyBinding::new("cmd-3", Scene3, None),
-        KeyBinding::new("cmd-4", Scene4, None),
-        KeyBinding::new("cmd-5", Scene5, None),
-        KeyBinding::new("cmd-6", Scene6, None),
-        KeyBinding::new("cmd-7", Scene7, None),
-        KeyBinding::new("cmd-8", Scene8, None),
-        KeyBinding::new("cmd-9", Scene9, None),
+        bind("secondary-q", Box::new(Quit), None),
+        bind("secondary-,", Box::new(OpenSettings), None),
+        bind("secondary-shift-s", Box::new(ToggleStream), None),
+        bind("secondary-shift-r", Box::new(ToggleRecord), None),
+        bind("secondary-1", Box::new(Scene1), None),
+        bind("secondary-2", Box::new(Scene2), None),
+        bind("secondary-3", Box::new(Scene3), None),
+        bind("secondary-4", Box::new(Scene4), None),
+        bind("secondary-5", Box::new(Scene5), None),
+        bind("secondary-6", Box::new(Scene6), None),
+        bind("secondary-7", Box::new(Scene7), None),
+        bind("secondary-8", Box::new(Scene8), None),
+        bind("secondary-9", Box::new(Scene9), None),
         // En teclados donde «+» va con mayúsculas, ⌘= también agranda.
-        KeyBinding::new("cmd-+", ChatZoomIn, None),
-        KeyBinding::new("cmd-=", ChatZoomIn, None),
-        KeyBinding::new("cmd--", ChatZoomOut, None),
+        bind("secondary-+", Box::new(ChatZoomIn), None),
+        bind("secondary-=", Box::new(ChatZoomIn), None),
+        bind("secondary--", Box::new(ChatZoomOut), None),
         KeyBinding::new("backspace", DeleteSelected, Some("Midulive")),
         KeyBinding::new("delete", DeleteSelected, Some("Midulive")),
         KeyBinding::new("left", NudgeLeft, Some("Midulive")),
@@ -293,16 +335,19 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", NudgeDown, Some("Midulive")),
         // En el contexto de la ventana principal: dentro de un campo de texto
         // ganan los atajos propios del campo (deshacer texto, copiar texto).
-        KeyBinding::new("cmd-z", Undo, Some("Midulive")),
-        KeyBinding::new("cmd-shift-z", Redo, Some("Midulive")),
-        KeyBinding::new("cmd-y", Redo, Some("Midulive")),
-        KeyBinding::new("cmd-c", CopyItem, Some("Midulive")),
-        KeyBinding::new("cmd-v", PasteItem, Some("Midulive")),
+        bind("secondary-z", Box::new(Undo), Some("Midulive")),
+        bind("secondary-shift-z", Box::new(Redo), Some("Midulive")),
+        bind("secondary-y", Box::new(Redo), Some("Midulive")),
+        bind("secondary-c", Box::new(CopyItem), Some("Midulive")),
+        bind("secondary-v", Box::new(PasteItem), Some("Midulive")),
     ]);
 }
 
 /// Menús de la app, en el idioma actual (se rehacen al cambiarlo).
 pub fn set_menus(cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    let _ = cx;
+    #[cfg(target_os = "macos")]
     cx.set_menus([
         Menu::new("Midulive").items([
             MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout),
@@ -342,11 +387,15 @@ pub fn run() {
             let bounds = Bounds::centered(None, size(px(1320.), px(860.)), cx);
             let opened = gpui_kit::open_window(
                 WindowOptions {
+                    #[cfg(target_os = "linux")]
+                    app_id: Some("live.midu.Midulive".into()),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(1040.), px(640.))),
                     titlebar: Some(TitlebarOptions {
+                        title: Some("Midulive".into()),
                         // gpui-component coloca los semáforos para una barra de 34 px (y = 9);
                         // la nuestra es más alta, así que los bajamos para centrarlos.
+                        #[cfg(target_os = "macos")]
                         traffic_light_position: Some(point(px(9.), px(9. + (main_view::TOP_HEIGHT - 34.) / 2.))),
                         ..TitleBar::title_bar_options()
                     }),

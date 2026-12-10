@@ -576,8 +576,8 @@ impl SettingsView {
             let id = dest.id;
             let custom = dest.platform == Platform::Custom;
             // Las cuentas se vinculan al destino principal de su plataforma.
-            let linked = first_twitch == Some(id);
-            let linked_youtube = first_youtube == Some(id);
+            let linked = cfg!(target_os = "macos") && first_twitch == Some(id);
+            let linked_youtube = cfg!(target_os = "macos") && first_youtube == Some(id);
             // Señal extra de una plataforma (p. ej. YouTube vertical): con nombre propio y se puede borrar.
             let extra = !custom && Some(id) != m.config.primary_destination(dest.platform).map(|d| d.id);
             let named = custom || extra;
@@ -621,7 +621,7 @@ impl SettingsView {
                             }),
                     )
                     .when(linked, |el| el.child(super::twitch::settings_block(&twitch, &main, cx)))
-                    .when(dest.platform == Platform::Twitch && !extra, |el| {
+                    .when(cfg!(target_os = "macos") && dest.platform == Platform::Twitch && !extra, |el| {
                         el.child(twitch_block(ix, dest, &main, m, cx))
                     })
                     .when(linked_youtube && youtube.read(cx).asks_client(), |el| {
@@ -742,6 +742,24 @@ impl SettingsView {
         let out = m.config.output.clone();
         let live = m.is_live();
         let cx: &App = cx;
+        #[cfg(target_os = "macos")]
+        let (encoder, encoders, encoder_help) = (
+            out.encoder,
+            EncoderKind::ALL.iter().map(|e| (e.label().to_string(), *e)).collect(),
+            tr(
+                "Hardware = mínimo uso de CPU. HEVC sólo en plataformas con Enhanced RTMP (YouTube).",
+                "Hardware = minimal CPU use. HEVC only on platforms with Enhanced RTMP (YouTube).",
+            ),
+        );
+        #[cfg(target_os = "linux")]
+        let (encoder, encoders, encoder_help) = (
+            if out.encoder == EncoderKind::H264Software { EncoderKind::H264Software } else { EncoderKind::H264Hardware },
+            vec![
+                (tr("H.264 (preferir VA-API)", "H.264 (prefer VA-API)").into(), EncoderKind::H264Hardware),
+                (tr("H.264 (software x264)", "H.264 (x264 software)").into(), EncoderKind::H264Software),
+            ],
+            tr("Se aplica al iniciar una nueva captura.", "Applies when starting a new capture session."),
+        );
         v_flex()
             .when(live, |el| {
                 el.child(notice(
@@ -754,15 +772,12 @@ impl SettingsView {
             })
             .child(field(
                 tr("Codificador de vídeo", "Video encoder"),
-                Some(tr(
-                    "Hardware = mínimo uso de CPU. HEVC sólo en plataformas con Enhanced RTMP (YouTube).",
-                    "Hardware = minimal CPU use. HEVC only on platforms with Enhanced RTMP (YouTube).",
-                )),
+                Some(encoder_help),
                 choice(
                     "encoder",
                     main,
-                    EncoderKind::ALL.iter().map(|e| (e.label().to_string(), *e)).collect(),
-                    out.encoder,
+                    encoders,
+                    encoder,
                     false,
                     |m, v, cx| {
                         m.config.output.encoder = v;

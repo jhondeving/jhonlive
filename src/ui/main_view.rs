@@ -325,11 +325,15 @@ impl MainView {
         if !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (engine, slot, probing) = (self.engine.clone(), self.device_probe.clone(), self.probing.clone());
             cx.background_spawn(async move {
-                objc2::rc::autoreleasepool(|_| {
+                let probe = || {
                     // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
                     engine.check_audio_devices();
                     *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
-                });
+                };
+                #[cfg(target_os = "macos")]
+                objc2::rc::autoreleasepool(|_| probe());
+                #[cfg(target_os = "linux")]
+                probe();
                 probing.store(false, std::sync::atomic::Ordering::Release);
             })
             .detach();
@@ -1419,6 +1423,7 @@ impl MainView {
     }
 
     /// Abre `live_pages` en una ventana nueva de Helium.
+    #[cfg(target_os = "macos")]
     fn open_live_pages(&self, window: &mut Window, cx: &mut Context<Self>) {
         let pages = self.live_pages(cx);
         if pages.is_empty() {
@@ -1445,10 +1450,20 @@ impl MainView {
         .detach();
     }
 
+    #[cfg(target_os = "linux")]
+    fn open_live_pages(&self, _: &mut Window, cx: &mut Context<Self>) {
+        for page in self.live_pages(cx) {
+            cx.open_url(&page);
+        }
+    }
+
     /// Lo que conviene revisar antes de emitir: micrófono silenciado o sin
     /// señal, fuentes en negro o sin imagen y destinos activos sin clave.
     pub fn preflight(&self) -> Vec<String> {
+        #[cfg(target_os = "macos")]
         let mic_live = self.engine.mixer().mic.is_live();
+        #[cfg(target_os = "linux")]
+        let mic_live = self.engine.levels().mic_live;
         let health = self.engine.frame_health(self.config.active_scene());
         preflight_problems(&self.config, mic_live, &health)
     }
@@ -2138,6 +2153,8 @@ struct PreviewView {
     main: Entity<MainView>,
     engine: Engine,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(target_os = "linux")]
+    painted_images: [Option<crate::engine::sys::PixelBuffer>; 2],
     #[cfg(test)]
     renders: usize,
     _subs: [Subscription; 2],
@@ -2265,6 +2282,8 @@ impl PreviewView {
             main,
             engine,
             bounds: Rc::new(Cell::new(None)),
+            #[cfg(target_os = "linux")]
+            painted_images: [None, None],
             #[cfg(test)]
             renders: 0,
             _subs,
@@ -2387,7 +2406,9 @@ impl PreviewView {
 }
 
 impl Render for PreviewView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "macos")]
+        let _ = window;
         #[cfg(test)]
         {
             self.renders += 1;
@@ -2411,6 +2432,17 @@ impl Render for PreviewView {
         self.engine.preview_seen();
         let frames: ArrayVec<(Canvas, crate::engine::sys::PixelBuffer), 2> =
             canvases.iter().filter_map(|(c, _)| Some((*c, self.engine.preview_frame(*c)?))).collect();
+        #[cfg(target_os = "linux")]
+        {
+            for (slot_idx, canvas_kind) in [(0, Canvas::Main), (1, Canvas::Vertical)] {
+                let current = frames.iter().find(|(c, _)| *c == canvas_kind).map(|(_, frame)| frame.clone());
+                if self.painted_images[slot_idx] != current
+                    && let Some(previous) = std::mem::replace(&mut self.painted_images[slot_idx], current)
+                {
+                    let _ = window.drop_image(previous);
+                }
+            }
+        }
         let hide_chat = self.hide_chat_buttons(cx);
         let twitch_marks = self.twitch_marks(cx);
         let muted = cx.theme().muted_foreground;
@@ -2477,7 +2509,12 @@ impl Render for PreviewView {
                             move |_, rects, window, cx| {
                                 for (canvas, rect) in &rects {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
+                                        #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
+                                        #[cfg(target_os = "linux")]
+                                        if let Err(err) = window.paint_image(*rect, *rect, Corners::default(), frame.clone(), 0, false) {
+                                            log::warn!("paint_image falló: {err:#}");
+                                        }
                                     }
                                 }
                                 if rects.len() > 1 {
@@ -3983,7 +4020,7 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
             .child(text)
     }
     let muted = theme.muted_foreground;
-    h_flex()
+    let status = h_flex()
         .flex_none()
         .h(px(STATUS_HEIGHT))
         // El selector sólo existe para comprobar en los tests que ocupa todo el ancho.
@@ -4079,8 +4116,12 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
         .when(s.streaming, |el| {
             el.child(item(Some(Icon::new(IconName::Network)), steady(format!("{} kbps", s.total_kbps), "00000 kbps"), muted))
         })
-        .child(fps_status(main, cx))
-        .child(super::gpu::status_item(main, cx))
+        .child(fps_status(main, cx));
+    #[cfg(target_os = "macos")]
+    let status = status.child(super::gpu::status_item(main, cx));
+    #[cfg(target_os = "linux")]
+    let status = status.children(s.encoders.iter().map(|encoder| item(None, encoder.name.to_string(), muted)));
+    status
         .child(item(Some(Icon::new(IconName::Cpu)), steady(format!("{:.1} %", s.cpu_percent), "000.0 %"), muted))
         .child(item(Some(Icon::new(IconName::MemoryStick)), steady(format!("{:.0} MB", s.mem_mb), "0000 MB"), muted))
 }

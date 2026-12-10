@@ -60,7 +60,7 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             edit_source(m, id, window, cx);
         }
         NewSource::Color => {
-            let id = m.add_source("Color".into(), SourceKind::Color { rgb: 0x7C6CFF }, cx);
+            let id = m.add_source("Color".into(), SourceKind::Color { rgb: 0xD4AF37 }, cx);
             edit_source(m, id, window, cx);
         }
         NewSource::Countdown => {
@@ -83,11 +83,22 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             m.add_source(tr("Chat individual", "Chat message").into(), SourceKind::Chat(Default::default()), cx);
         }
         NewSource::Browser => {
-            // La página, del tamaño del lienzo que se edita.
-            let (width, height) = m.canvas();
-            let browser = BrowserSource { width, height, ..BrowserSource::default() };
-            let id = m.add_source(tr("Navegador", "Browser").into(), SourceKind::Browser(browser), cx);
-            edit_source(m, id, window, cx);
+            #[cfg(target_os = "linux")]
+            {
+                window.push_notification(
+                    Notification::warning(tr("La fuente de navegador todavía no está disponible en Linux.", "Browser source is not yet available on Linux.")),
+                    cx,
+                );
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // La página, del tamaño del lienzo que se edita.
+                let (width, height) = m.canvas();
+                let browser = BrowserSource { width, height, ..BrowserSource::default() };
+                let id = m.add_source(tr("Navegador", "Browser").into(), SourceKind::Browser(browser), cx);
+                edit_source(m, id, window, cx);
+            }
         }
         NewSource::Image => {
             let paths = cx.prompt_for_paths(PathPromptOptions {
@@ -122,8 +133,8 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
                     if !is_supported_video(&path) {
                         window.push_notification(
                             Notification::warning(tr(
-                                "macOS sólo reproduce MP4, MOV y M4V. Convierte el archivo a uno de esos formatos.",
-                                "macOS only plays MP4, MOV and M4V. Convert the file to one of those formats.",
+                                "Formato de vídeo no compatible.",
+                                "Unsupported video format.",
                             ))
                             .title(tr("Formato de vídeo no compatible", "Unsupported video format")),
                             cx,
@@ -138,6 +149,34 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             })
             .detach();
         }
+        #[cfg(target_os = "linux")]
+        NewSource::Display => {
+            let source = SourceKind::Display { display_id: 0, uuid: None, show_cursor: true };
+            m.add_source(tr("Captura de pantalla", "Screen capture").into(), source, cx);
+        }
+        #[cfg(target_os = "linux")]
+        NewSource::Window => {
+            let source = SourceKind::Window { window_id: 0, title: String::new() };
+            m.add_source(tr("Captura de ventana", "Window capture").into(), source, cx);
+        }
+        #[cfg(target_os = "linux")]
+        NewSource::Camera => {
+            if m.enumerating_devices {
+                return;
+            }
+            m.enumerating_devices = true;
+            let load = cx.background_spawn(async move { Devices::load(NewSource::Camera) });
+            cx.spawn_in(window, async move |this, cx| {
+                let found = load.await;
+                this.update_in(cx, |m, window, cx| {
+                    m.enumerating_devices = false;
+                    pick_device(m, NewSource::Camera, found, window, cx);
+                })
+                .ok();
+            })
+            .detach();
+        }
+        #[cfg(target_os = "macos")]
         NewSource::Display | NewSource::Window | NewSource::Camera => {
             if kind != NewSource::Camera && !devices::screen_permission() {
                 devices::request_screen_permission();
@@ -171,10 +210,17 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
     }
 }
 
-/// Contenedores que AVFoundation sabe abrir.
+/// Contenedores de vídeo soportados por el motor de la plataforma.
 fn is_supported_video(path: &std::path::Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "qt" | "3gp" | "3g2")
+    #[cfg(target_os = "macos")]
+    {
+        matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "qt" | "3gp" | "3g2")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "ogv" | "ts")
+    }
 }
 
 /// Una pantalla tal y como se ofrece para elegirla.
