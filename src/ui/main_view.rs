@@ -40,8 +40,10 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
+#[cfg(target_os = "macos")]
+use gpui_kit::component::TitleBar;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
@@ -64,8 +66,13 @@ const DOCK_HEIGHT: f32 = 268.;
 const DOCK_MIN_HEIGHT: f32 = 160.;
 /// Lo mínimo que se deja al preview al agrandar el panel inferior.
 const PREVIEW_MIN_HEIGHT: f32 = 140.;
-const STATUS_HEIGHT: f32 = 28.;
+const STATUS_HEIGHT: f32 = if cfg!(target_os = "linux") { 34. } else { 28. };
+#[cfg(target_os = "linux")]
+const TOP_HEIGHT: f32 = 0.;
+#[cfg(target_os = "macos")]
 pub(crate) const TOP_HEIGHT: f32 = 40.;
+const RAIL_WIDTH: f32 = if cfg!(target_os = "linux") { 60. } else { 0. };
+// Conserva el área del preview y, con ella, el tamaño de sus buffers.
 const STAGE_PADDING: f32 = 18.;
 const HANDLE: f32 = 9.;
 
@@ -1597,7 +1604,10 @@ enum CloseState {
 pub struct Shell {
     close_state: CloseState,
     main: Entity<MainView>,
+    #[cfg(target_os = "macos")]
     top: Entity<TopBar>,
+    #[cfg(target_os = "linux")]
+    rail: Entity<StudioRail>,
     preview: Entity<PreviewView>,
     dock: Entity<Dock>,
     status: Entity<StatusBar>,
@@ -1620,7 +1630,10 @@ impl Shell {
     pub fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (engine, preview_rx) = Engine::new(&config);
         let main = cx.new(|cx| MainView::new(config, engine.clone(), cx));
+        #[cfg(target_os = "macos")]
         let top = cx.new(|cx| TopBar::new(main.clone(), cx));
+        #[cfg(target_os = "linux")]
+        let rail = cx.new(|cx| StudioRail::new(main.clone(), cx));
         let meters = cx.new(|cx| Meters::new(engine.clone(), cx));
         let meter_slots = MeterSlots::default();
         let dock = cx.new(|cx| Dock::new(main.clone(), meters.clone(), meter_slots.clone(), cx));
@@ -1708,7 +1721,12 @@ impl Shell {
         }
 
         Self {
-            close_state: CloseState::Open, main, top, preview, dock, status, meters, meter_slots,
+            close_state: CloseState::Open, main,
+            #[cfg(target_os = "macos")]
+            top,
+            #[cfg(target_os = "linux")]
+            rail,
+            preview, dock, status, meters, meter_slots,
             chat_panel, show_chat, focus, _subs,
         }
     }
@@ -1867,10 +1885,81 @@ impl Render for Shell {
                 .child(tr("Cerrando JhonLive…", "Closing JhonLive…")).into_any_element();
         }
         let main = &self.main;
-        let top_style = StyleRefinement::default().w_full().h(px(TOP_HEIGHT)).flex_none();
-        let dock_height = clamp_dock_height(main.read(cx).config.ui.dock_height, window.viewport_size().height.into());
+        let dock_height = clamp_dock_height(main.read(cx).config.ui.dock_height, studio_content_size(window).height.into());
         let theme = cx.theme();
-        v_flex()
+        let stage = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h(px(PREVIEW_MIN_HEIGHT))
+            .w_full()
+            .child(self.preview.clone())
+            // Cacheado: si no, se volvería a construir con cada frame del preview.
+            .when(self.show_chat, |el| {
+                let style = StyleRefinement::default()
+                    .w(px(super::live_panel::PANEL_WIDTH))
+                    .flex_none()
+                    .h_full()
+                    .min_h_0();
+                el.child(AnyView::from(self.chat_panel.clone()).cached(style))
+            });
+
+        let slots = self.meter_slots.clone();
+        let db = self.meters.read(cx).db;
+        let audio = &main.read(cx).config.audio;
+        let active = [
+            audio.mic_enabled && !audio.mic_muted,
+            audio.system_enabled && !audio.system_muted,
+            true,
+        ];
+        let gray = theme.border;
+        let dock = v_flex()
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(dock_height))
+            .child(AnyView::from(self.dock.clone()).cached(StyleRefinement::default().size_full()))
+            // El nivel de los vúmetros, encima de sus pistas (ver `MeterSlots`).
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| paint_meter_levels(window, &slots.borrow(), db, active, gray),
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .child(
+                resize_handle::<DockResize, DockResize>("dock-height", Axis::Vertical)
+                    .with_appearance(divider_handle())
+                    .on_drag(DockResize, |drag, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| drag.clone())
+                    })
+                    // Doble clic: vuelve a la altura por defecto.
+                    .on_double_click(on(main, |m, _: &ClickEvent, _, cx| {
+                        m.config.ui.dock_height = 0.;
+                        m.settings_changed(cx);
+                    })),
+            );
+        let workspace = v_flex().flex_1().min_w_0().min_h_0().child(stage).child(dock);
+        #[cfg(target_os = "linux")]
+        let workspace = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                AnyView::from(self.rail.clone())
+                    .cached(StyleRefinement::default().w(px(RAIL_WIDTH)).h_full().flex_none()),
+            )
+            .child(workspace);
+        #[cfg(target_os = "macos")]
+        let workspace = workspace.w_full();
+
+        let layout = v_flex()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -1938,70 +2027,17 @@ impl Render for Shell {
             .on_action(on(main, |m, _: &Scene6, _, cx| m.select_scene_index(5, cx)))
             .on_action(on(main, |m, _: &Scene7, _, cx| m.select_scene_index(6, cx)))
             .on_action(on(main, |m, _: &Scene8, _, cx| m.select_scene_index(7, cx)))
-            .on_action(on(main, |m, _: &Scene9, _, cx| m.select_scene_index(8, cx)))
-            .child(AnyView::from(self.top.clone()).cached(top_style))
+            .on_action(on(main, |m, _: &Scene9, _, cx| m.select_scene_index(8, cx)));
+        #[cfg(target_os = "macos")]
+        let layout = layout.child(
+            AnyView::from(self.top.clone()).cached(StyleRefinement::default().w_full().h(px(TOP_HEIGHT)).flex_none()),
+        );
+
+        layout
+            .child(workspace)
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h(px(PREVIEW_MIN_HEIGHT))
-                    .w_full()
-                    .child(self.preview.clone())
-                    // Cacheado: si no, se volvería a construir con cada frame del preview.
-                    .when(self.show_chat, |el| {
-                        let style = StyleRefinement::default()
-                            .w(px(super::live_panel::PANEL_WIDTH))
-                            .flex_none()
-                            .h_full()
-                            .min_h_0();
-                        el.child(AnyView::from(self.chat_panel.clone()).cached(style))
-                    }),
-            )
-            .child(
-                v_flex()
-                    .relative()
-                    .flex_none()
-                    .w_full()
-                    .h(px(dock_height + STATUS_HEIGHT))
-                    .child(AnyView::from(self.dock.clone()).cached(StyleRefinement::default().w_full().h(px(dock_height))))
-                    .child(
-                        AnyView::from(self.status.clone())
-                            .cached(StyleRefinement::default().w_full().flex_none().h(px(STATUS_HEIGHT))),
-                    )
-                    // El nivel de los vúmetros, encima de sus pistas (ver `MeterSlots`).
-                    .child({
-                        let slots = self.meter_slots.clone();
-                        let db = self.meters.read(cx).db;
-                        let audio = &main.read(cx).config.audio;
-                        let active = [
-                            audio.mic_enabled && !audio.mic_muted,
-                            audio.system_enabled && !audio.system_muted,
-                            true,
-                        ];
-                        let gray = cx.theme().border;
-                        canvas(
-                            |_, _, _| {},
-                            move |_, _, window, _| paint_meter_levels(window, &slots.borrow(), db, active, gray),
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                    })
-                    .child(
-                        resize_handle::<DockResize, DockResize>("dock-height", Axis::Vertical)
-                            .with_appearance(divider_handle())
-                            .on_drag(DockResize, |drag, _, _, cx| {
-                                cx.stop_propagation();
-                                cx.new(|_| drag.clone())
-                            })
-                            // Doble clic: vuelve a la altura por defecto.
-                            .on_double_click(on(main, |m, _: &ClickEvent, _, cx| {
-                                m.config.ui.dock_height = 0.;
-                                m.settings_changed(cx);
-                            })),
-                    ),
+                AnyView::from(self.status.clone())
+                    .cached(StyleRefinement::default().w_full().flex_none().h(px(STATUS_HEIGHT))),
             )
             .into_any_element()
     }
@@ -2055,15 +2091,32 @@ fn clamp_dock_height(saved: f32, window_height: f32) -> f32 {
     wanted.clamp(DOCK_MIN_HEIGHT, max)
 }
 
+fn studio_content_size(window: &Window) -> Size<Pixels> {
+    let viewport = window.viewport_size();
+    #[cfg(target_os = "linux")]
+    let viewport = {
+        let padding = gpui_kit::component::window_paddings(window);
+        // Cada borde con sombra también tiene un marco de un píxel lógico.
+        let inset = |padding| if padding > px(0.) { padding + px(1.) } else { padding };
+        size(
+            viewport.width - inset(padding.left) - inset(padding.right),
+            viewport.height - inset(padding.top) - inset(padding.bottom),
+        )
+    };
+    viewport
+}
+
 // =====================================================================
 // Barra superior
 // =====================================================================
 
+#[cfg(target_os = "macos")]
 struct TopBar {
     main: Entity<MainView>,
     _subs: [Subscription; 2],
 }
 
+#[cfg(target_os = "macos")]
 impl TopBar {
     fn new(main: Entity<MainView>, cx: &mut Context<Self>) -> Self {
         let live = main.read(cx).live_signal.clone();
@@ -2072,6 +2125,7 @@ impl TopBar {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// Que un clic en un control de la barra superior no llegue a la propia barra:
 /// su `on_double_click` maximiza la ventana, y dos clics seguidos en un botón
 /// (p. ej. «Horizontal») no deben hacerlo.
@@ -2079,6 +2133,47 @@ fn own_clicks<E: InteractiveElement>(el: E) -> E {
     el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
+#[cfg(target_os = "linux")]
+struct StudioRail {
+    main: Entity<MainView>,
+    _sub: Subscription,
+}
+
+#[cfg(target_os = "linux")]
+impl StudioRail {
+    fn new(main: Entity<MainView>, cx: &mut Context<Self>) -> Self {
+        let _sub = cx.observe(&main, |_, _, cx| cx.notify());
+        Self { main, _sub }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Render for StudioRail {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .debug_selector(|| "studio-rail".into())
+            .size_full()
+            .items_center()
+            .gap_3()
+            .pt_3()
+            .pb_3()
+            .bg(cx.theme().title_bar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .id("app-brand")
+                    .cursor_pointer()
+                    .child(img("jhonlive/icon.png").size(px(32.)).rounded(px(8.)))
+                    .tooltip(|window, cx| Tooltip::new(tr("Acerca de JhonLive", "About JhonLive")).build(window, cx))
+                    .on_click(|_, window, cx| super::about::open(window, cx)),
+            )
+            .child(div().w(px(34.)).h(px(1.)).bg(cx.theme().border))
+            .child(studio_tools(&self.main, cx))
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl Render for TopBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main = self.main.clone();
@@ -2107,6 +2202,7 @@ impl Render for TopBar {
             .child(
                 h_flex()
                     .gap_2()
+                    .min_w_0()
                     .items_center()
                     .child(own_clicks(
                         h_flex()
@@ -2119,7 +2215,10 @@ impl Render for TopBar {
                             .on_click(|_, window, cx| super::about::open(window, cx)),
                     ))
                     .child(div().text_color(theme.muted_foreground).text_xs().child("/"))
-                    .child(div().text_sm().text_color(theme.muted_foreground).child(m.config.active_scene().name.clone())),
+                    .child(
+                        div().min_w_0().truncate().text_sm().text_color(theme.muted_foreground)
+                            .child(m.config.active_scene().name.clone()),
+                    ),
             )
             .child(
                 h_flex()
@@ -2131,119 +2230,124 @@ impl Render for TopBar {
                     .when(stats.recording, |el| {
                         el.child(badge(format!("REC  {}", format_clock(stats.record_secs)), palette::live()))
                     })
-                    .map(|el| {
-                        if !m.config.vertical.enabled {
-                            return el.child(
-                                div().text_xs().text_color(theme.muted_foreground).child(format!("{cw}×{ch}")),
-                            );
-                        }
-                        // Con dos lienzos: qué lienzos se ven en el preview (uno o los dos, nunca ninguno).
-                        let shown = m.shown_canvases();
-                        let segment = |canvas: Canvas| {
-                            let (id, icon) = match canvas {
-                                Canvas::Main => ("canvas-main", AppIcon::Monitor),
-                                Canvas::Vertical => ("canvas-vertical", AppIcon::Smartphone),
-                            };
-                            let on_ = shown.contains(&canvas);
-                            let last = on_ && shown.len() == 1;
-                            let name = canvas.label().to_lowercase();
-                            let tip: SharedString = if last {
-                                tr("Siempre se ve al menos un lienzo", "At least one canvas is always shown").into()
-                            } else if on_ {
-                                trf!("Ocultar el lienzo {name} del preview", "Hide the {name} canvas from the preview").into()
-                            } else {
-                                trf!("Ver también el lienzo {name} en el preview", "Also show the {name} canvas in the preview")
-                                    .into()
-                            };
-                            h_flex()
-                                .id(id)
-                                .h(px(22.))
-                                .px_2p5()
-                                .gap_1p5()
-                                .rounded(px(5.))
-                                .text_xs()
-                                .font_medium()
-                                .map(|el| {
-                                    if on_ {
-                                        el.bg(theme.secondary_active)
-                                            .text_color(theme.foreground)
-                                            .shadow(vec![BoxShadow {
-                                                color: hsla(0., 0., 0., 0.35),
-                                                offset: point(px(0.), px(1.)),
-                                                blur_radius: px(2.),
-                                                spread_radius: px(0.),
-                                                inset: false,
-                                            }])
-                                    } else {
-                                        el.text_color(theme.muted_foreground)
-                                            .hover(|s| s.bg(theme.secondary_hover).text_color(theme.foreground))
-                                    }
-                                })
-                                .when(!last, |el| el.cursor_pointer())
-                                .child(icon.icon().small())
-                                .child(canvas.label())
-                                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                                .on_click(on(&main, move |m, _: &ClickEvent, _, cx| m.toggle_canvas_shown(canvas, cx)))
-                        };
-                        el.child(own_clicks(
-                            h_flex()
-                                .id("canvas-toggle")
-                                .flex_none()
-                                .p(px(2.))
-                                .gap(px(2.))
-                                .rounded(px(7.))
-                                .bg(theme.muted)
-                                .border_1()
-                                .border_color(theme.border)
-                                .children(Canvas::ALL.map(segment)),
-                        ))
+                    .when(!m.config.vertical.enabled, |el| {
+                        el.child(div().text_xs().text_color(theme.muted_foreground).child(format!("{cw}×{ch}")))
                     })
-                    .when(m.has_chat_accounts(), |el| {
-                        el.child(own_clicks(
-                            super::live_panel::toggle_button(m.config.ui.twitch_panel)
-                                .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.toggle_chat_panel(cx))),
-                        ))
-                    })
-                    .child(own_clicks(
-                        h_flex()
-                            .id("undo-redo")
-                            .child(
-                                Button::new("undo")
-                                    .ghost()
-                                    .small()
-                                    .icon(lucide("undo-2"))
-                                    .tooltip(tr("Deshacer (⌘Z)", "Undo (⌘Z)"))
-                                    .disabled(!m.can_undo())
-                                    .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.undo(cx))),
-                            )
-                            .child(
-                                Button::new("redo")
-                                    .ghost()
-                                    .small()
-                                    .icon(lucide("redo-2"))
-                                    .tooltip(tr("Rehacer (⇧⌘Z)", "Redo (⇧⌘Z)"))
-                                    .disabled(!m.can_redo())
-                                    .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.redo(cx))),
-                            ),
-                    ))
-                    .child(own_clicks(
-                        Button::new("open-appearance")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Palette)
-                            .tooltip(tr("Apariencia y diseño", "Appearance & design"))
-                            .on_click(on(&main, |m, _: &ClickEvent, window, cx| settings::open_tab(m, 6, window, cx))),
-                    ))
-                    .child(own_clicks(
-                        Button::new("open-settings")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Settings)
-                            .tooltip(tr("Ajustes (⌘,)", "Settings (⌘,)"))
-                            .on_click(on(&main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
-                    )),
+                    .child(own_clicks(studio_tools(&main, cx))),
             )
     }
+}
+
+fn studio_tools(main: &Entity<MainView>, cx: &App) -> Div {
+    let m = main.read(cx);
+    let theme = cx.theme();
+    let rail = cfg!(target_os = "linux");
+    let group = |content: Div| content.when(rail, |el| el.flex_col().gap_1());
+    let tool = |id| Button::new(id).ghost().small().when(rail, |el| el.w(px(40.)).h(px(40.)));
+    group(h_flex())
+        .gap_2()
+        .when(rail, |el| el.flex_1().min_h_0())
+        .when(m.config.vertical.enabled, |el| {
+            let shown = m.shown_canvases();
+            let segment = |canvas: Canvas| {
+                let (id, icon) = match canvas {
+                    Canvas::Main => ("canvas-main", AppIcon::Monitor),
+                    Canvas::Vertical => ("canvas-vertical", AppIcon::Smartphone),
+                };
+                let visible = shown.contains(&canvas);
+                let last = visible && shown.len() == 1;
+                let name = canvas.label().to_lowercase();
+                let tip: SharedString = if last {
+                    tr("Siempre se ve al menos un lienzo", "At least one canvas is always shown").into()
+                } else if visible {
+                    trf!("Ocultar el lienzo {name} del preview", "Hide the {name} canvas from the preview").into()
+                } else {
+                    trf!("Ver también el lienzo {name} en el preview", "Also show the {name} canvas in the preview").into()
+                };
+                let active_color = if rail && canvas == m.editing_canvas() {
+                    palette::accent().opacity(0.24)
+                } else {
+                    theme.secondary_active
+                };
+                h_flex()
+                    .id(id)
+                    .debug_selector(move || id.into())
+                    .when(rail, |el| el.size(px(40.)).justify_center())
+                    .when(!rail, |el| el.h(px(22.)).px_2p5())
+                    .gap_1p5()
+                    .rounded(px(5.))
+                    .text_xs()
+                    .font_medium()
+                    .map(|el| {
+                        if visible {
+                            el.bg(active_color).text_color(theme.foreground).when(!rail, |el| {
+                                el.shadow(vec![BoxShadow {
+                                    color: hsla(0., 0., 0., 0.35),
+                                    offset: point(px(0.), px(1.)),
+                                    blur_radius: px(2.),
+                                    spread_radius: px(0.),
+                                    inset: false,
+                                }])
+                            })
+                        } else {
+                            el.text_color(theme.muted_foreground)
+                                .hover(|s| s.bg(theme.secondary_hover).text_color(theme.foreground))
+                        }
+                    })
+                    .when(!last, |el| el.cursor_pointer())
+                    .child(if rail { icon.icon().with_size(px(19.)) } else { icon.icon().small() })
+                    .when(!rail, |el| el.child(canvas.label()))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.toggle_canvas_shown(canvas, cx)))
+            };
+            el.child(
+                group(h_flex())
+                    .id("canvas-toggle")
+                    .flex_none()
+                    .when(!rail, |el| {
+                        el.p(px(2.)).gap(px(2.)).rounded(px(7.)).bg(theme.muted)
+                            .border_1().border_color(theme.border)
+                    })
+                    .children(Canvas::ALL.map(segment)),
+            )
+        })
+        .when(m.has_chat_accounts(), |el| {
+            el.child(
+                super::live_panel::toggle_button(m.config.ui.twitch_panel)
+                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.toggle_chat_panel(cx))),
+            )
+        })
+        .child(
+            group(h_flex())
+                .id("undo-redo")
+                .child(
+                    tool("undo").icon(lucide("undo-2"))
+                        .tooltip(if rail { tr("Deshacer (Ctrl+Z)", "Undo (Ctrl+Z)") } else { tr("Deshacer (⌘Z)", "Undo (⌘Z)") })
+                        .disabled(!m.can_undo())
+                        .on_click(on(main, |m, _: &ClickEvent, _, cx| m.undo(cx))),
+                )
+                .child(
+                    tool("redo").icon(lucide("redo-2"))
+                        .tooltip(if rail {
+                            tr("Rehacer (Ctrl+Mayús+Z)", "Redo (Ctrl+Shift+Z)")
+                        } else {
+                            tr("Rehacer (⇧⌘Z)", "Redo (⇧⌘Z)")
+                        })
+                        .disabled(!m.can_redo())
+                        .on_click(on(main, |m, _: &ClickEvent, _, cx| m.redo(cx))),
+                ),
+        )
+        .child(
+            tool("open-appearance").icon(IconName::Palette)
+                .tooltip(tr("Apariencia y diseño", "Appearance & design"))
+                .on_click(on(main, |m, _: &ClickEvent, window, cx| settings::open_tab(m, 6, window, cx))),
+        )
+        .when(rail, |el| el.child(div().flex_1()))
+        .child(
+            tool("open-settings").icon(IconName::Settings)
+                .tooltip(if rail { tr("Ajustes (Ctrl+,)", "Settings (Ctrl+,)") } else { tr("Ajustes (⌘,)", "Settings (⌘,)") })
+                .on_click(on(main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
+        )
 }
 
 // =====================================================================
@@ -2264,7 +2368,7 @@ struct PreviewView {
 /// Alto reservado sobre cada lienzo para su nombre cuando se ven los dos.
 const CANVAS_LABEL: f32 = 22.;
 /// Separación entre lienzos cuando se ven los dos.
-const CANVAS_GAP: f32 = 16.;
+const CANVAS_GAP: f32 = if cfg!(target_os = "linux") { 14. } else { 16. };
 
 type CanvasRects = ArrayVec<(Canvas, Bounds<Pixels>), 2>;
 
@@ -2653,7 +2757,9 @@ impl Render for PreviewView {
                                         #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
                                         #[cfg(target_os = "linux")]
-                                        if let Err(err) = window.paint_image(*rect, *rect, Corners::default(), frame.clone(), 0, false) {
+                                        if let Err(err) = window.paint_image(
+                                            *rect, *rect, Corners::default(), frame.clone(), 0, false,
+                                        ) {
                                             log::warn!("paint_image falló: {err:#}");
                                         }
                                     }
@@ -2662,7 +2768,12 @@ impl Render for PreviewView {
                                         point(rect.origin.x - px(1.), rect.origin.y - px(1.)),
                                         size(rect.size.width + px(2.), rect.size.height + px(2.)),
                                     );
-                                    window.paint_quad(outline(frame_border, border_color.opacity(0.8), BorderStyle::Solid));
+                                    let color = if cfg!(target_os = "linux") && *canvas == editing {
+                                        accent.opacity(0.55)
+                                    } else {
+                                        border_color.opacity(0.8)
+                                    };
+                                    window.paint_quad(outline(frame_border, color, BorderStyle::Solid));
                                 }
                                 if rects.len() > 1 {
                                     for (canvas, rect) in &rects {
@@ -2939,7 +3050,6 @@ impl Render for StatusBar {
 /// Una columna del panel inferior. Las fijas conservan su ancho al cambiar el
 /// tamaño de la ventana; las demás se reparten el espacio que queda.
 struct Column {
-    default: Option<f32>,
     min: f32,
     max: f32,
     fixed: bool,
@@ -2947,11 +3057,11 @@ struct Column {
 
 /// Escenas, fuentes, mezclador, destinos y controles.
 const COLUMNS: [Column; 5] = [
-    Column { default: Some(190.), min: 140., max: 420., fixed: true },
-    Column { default: None, min: 180., max: f32::MAX, fixed: false },
-    Column { default: None, min: 220., max: f32::MAX, fixed: false },
-    Column { default: None, min: 180., max: f32::MAX, fixed: false },
-    Column { default: Some(236.), min: 200., max: 360., fixed: true },
+    Column { min: 140., max: 420., fixed: true },
+    Column { min: 180., max: f32::MAX, fixed: false },
+    Column { min: 220., max: f32::MAX, fixed: false },
+    Column { min: 180., max: f32::MAX, fixed: false },
+    Column { min: 200., max: 360., fixed: true },
 ];
 /// Separación horizontal entre columnas (la mitad a cada lado de cada una).
 const COLUMN_GAP: f32 = 8.;
@@ -3053,11 +3163,44 @@ impl Dock {
         }
     }
 
-    /// Anchos con los que arrancan las columnas: los guardados, reajustados a
-    /// la ventana actual (las fijas se respetan; las demás, en proporción).
+    /// Distribuye el espacio sobrante entre las columnas, respetando sus
+    /// mínimos incluso cuando el perfil se guardó en una ventana más ancha.
+    #[cfg(target_os = "linux")]
+    fn initial_widths(saved: &[f32], available: f32) -> [Option<f32>; 5] {
+        const DEFAULT_WEIGHTS: [f32; 5] = [0.12, 0.22, 0.34, 0.22, 0.10];
+        let minimum: f32 = COLUMNS.iter().map(|column| column.min).sum();
+        let extra = (available - minimum).max(0.);
+        let mut weights = DEFAULT_WEIGHTS;
+        if saved.len() == COLUMNS.len() && saved.iter().all(|w| w.is_finite() && *w > 0.) {
+            let saved_extra: [f32; 5] = std::array::from_fn(|ix| {
+                let column = &COLUMNS[ix];
+                saved[ix].clamp(column.min, column.max) - column.min
+            });
+            let total: f32 = saved_extra.iter().sum();
+            if total > 0. {
+                weights = saved_extra.map(|w| w / total);
+            }
+        }
+        let widths: [f32; 5] = std::array::from_fn(|ix| {
+            let column = &COLUMNS[ix];
+            (column.min + extra * weights[ix]).min(column.max)
+        });
+        // Si Escenas o Controles alcanzan su máximo, el espacio sobrante
+        // vuelve a las columnas que pueden seguir creciendo.
+        let leftover = (available - widths.iter().sum::<f32>()).max(0.);
+        let flexible_weight: f32 = DEFAULT_WEIGHTS[1..4].iter().sum();
+        std::array::from_fn(|ix| {
+            let extra = if COLUMNS[ix].fixed { 0. } else { leftover * DEFAULT_WEIGHTS[ix] / flexible_weight };
+            Some(widths[ix] + extra)
+        })
+    }
+
+    /// Anchos guardados, reajustados a la ventana actual (las columnas fijas
+    /// se respetan; las demás se ajustan en proporción).
+    #[cfg(target_os = "macos")]
     fn initial_widths(saved: &[f32], available: f32) -> [Option<f32>; 5] {
         if saved.len() != COLUMNS.len() || saved.iter().any(|w| !w.is_finite() || *w <= 0.) {
-            return COLUMNS.each_ref().map(|c| c.default);
+            return [Some(190.), None, None, None, Some(236.)];
         }
         let width = |ix: usize| saved[ix].clamp(COLUMNS[ix].min, COLUMNS[ix].max);
         let fixed: f32 = (0..COLUMNS.len()).filter(|&ix| COLUMNS[ix].fixed).map(width).sum();
@@ -3068,6 +3211,17 @@ impl Dock {
             Some(if c.fixed { width(ix) } else { (width(ix) * scale).max(c.min) })
         })
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[core::prelude::v1::test]
+fn restored_dock_fills_wide_window_when_scenes_column_reaches_its_limit() {
+    let widths = Dock::initial_widths(&[420., 180., 220., 180., 200.], 1854.);
+    let [scenes, sources, mixer, destinations, controls] = widths.map(Option::unwrap);
+    assert_eq!(scenes, 420.);
+    assert_eq!(controls, 200.);
+    assert!(mixer > sources && mixer > destinations);
+    assert!((scenes + sources + mixer + destinations + controls - 1854.).abs() < 0.01);
 }
 
 /// Divisor (entre columnas o sobre el panel inferior): una línea fina en
@@ -3082,7 +3236,10 @@ fn divider_handle() -> ResizeHandleRenderer {
         };
         // Vertical: el tirador cambia alturas, así que la línea es horizontal.
         let horizontal = handle.axis() == Axis::Vertical;
-        let line = div().flex_none().flex().bg(cx.theme().border.opacity(0.6));
+        let line = div().flex_none().flex().when(
+            horizontal || !cfg!(target_os = "linux"),
+            |el| el.bg(cx.theme().border.opacity(0.6)),
+        );
         let line = if horizontal { line.h(px(1.)).w_full().justify_center() } else { line.w(px(1.)).h_full().items_center() };
         Some(
             line.when(length > 0., |line| {
@@ -3104,7 +3261,7 @@ fn column(ix: usize, width: Option<f32>, content: Div) -> ResizablePanel {
         .px(px(COLUMN_GAP / 2.))
         .size_range(px(c.min)..px(c.max))
         .when_some(width, |panel, w| panel.size(px(w)))
-        .when(c.fixed, |panel| panel.fixed())
+        .when(cfg!(target_os = "macos") && c.fixed, |panel| panel.fixed())
         .child(content.flex_1())
 }
 
@@ -3124,13 +3281,17 @@ fn panel(
         .h_full()
         .min_w_0()
         .overflow_hidden()
+        .when(cfg!(target_os = "linux"), |el| {
+            el.rounded(px(8.)).border_1().border_color(theme.border).bg(palette::panel())
+        })
         .child(
             h_flex()
                 .flex_none()
-                .h(px(28.))
+                .h(px(if cfg!(target_os = "linux") { 26. } else { 28. }))
                 .pl_3()
                 .pr_1()
                 .justify_between()
+                .when(cfg!(target_os = "linux"), |el| el.border_b_1().border_color(theme.border))
                 .child(
                     div()
                         .text_xs()
@@ -4474,7 +4635,7 @@ impl Render for Dock {
         let m = main.read(cx);
         let cx: &App = cx;
         // Sólo cuentan hasta que la columna tiene tamaño propio (primer frame).
-        let available = f32::from(window.viewport_size().width) - COLUMN_GAP;
+        let available = f32::from(studio_content_size(window).width) - RAIL_WIDTH - COLUMN_GAP;
         let widths = Self::initial_widths(&m.config.ui.dock_columns, available);
         v_flex().size_full().child(
             div()
@@ -4482,7 +4643,9 @@ impl Render for Dock {
                 .min_h_0()
                 .w_full()
                 .px(px(COLUMN_GAP / 2.))
-                .py_2()
+                .map(|el| {
+                    if cfg!(target_os = "linux") { el.py(px(COLUMN_GAP)) } else { el.py_2() }
+                })
                 .border_t_1()
                 .border_color(cx.theme().border)
                 .child(

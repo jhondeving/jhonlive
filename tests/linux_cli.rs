@@ -4,7 +4,7 @@ use std::{fs, process::Command};
 
 #[test]
 fn linux_help_lists_recording_and_streaming() {
-    let output = Command::new(env!("CARGO_BIN_EXE_midulive"))
+    let output = Command::new(env!("CARGO_BIN_EXE_jhonlive"))
         .arg("--help")
         .output()
         .unwrap();
@@ -21,7 +21,7 @@ fn recording_never_replaces_an_existing_file() {
     let recording = dir.path().join("existing.mp4");
     fs::write(&recording, b"previous recording").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_midulive"))
+    let output = Command::new(env!("CARGO_BIN_EXE_jhonlive"))
         .arg("--record")
         .arg(&recording)
         .output()
@@ -33,14 +33,14 @@ fn recording_never_replaces_an_existing_file() {
 
 #[test]
 fn streaming_requires_a_key_before_opening_the_desktop_portal() {
-    let output = Command::new(env!("CARGO_BIN_EXE_midulive"))
+    let output = Command::new(env!("CARGO_BIN_EXE_jhonlive"))
         .args(["--stream", "rtmp://127.0.0.1/live"])
-        .env_remove("MIDULIVE_STREAM_KEY")
+        .env_remove("JHONLIVE_STREAM_KEY")
         .output()
         .unwrap();
 
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("falta la clave de emisión"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Falta la clave de emisión"));
 }
 
 #[test]
@@ -54,11 +54,11 @@ fn previews_an_obs_profile_without_writing_configuration() {
     fs::write(profile.join("basic.ini"), "[Video]\nOutputCX=1280\nOutputCY=720\n").unwrap();
     fs::write(scenes.join("Prueba.json"), r#"{"sources":[]}"#).unwrap();
 
-    let config = dir.path().join("midulive-config");
-    let output = Command::new(env!("CARGO_BIN_EXE_midulive"))
+    let config = dir.path().join("jhonlive-config");
+    let output = Command::new(env!("CARGO_BIN_EXE_jhonlive"))
         .args(["--import-obs", "--dry-run", "--obs-dir"])
         .arg(&obs)
-        .env("MIDULIVE_CONFIG_DIR", &config)
+        .env("JHONLIVE_CONFIG_DIR", &config)
         .output()
         .unwrap();
 
@@ -70,7 +70,7 @@ fn previews_an_obs_profile_without_writing_configuration() {
 
 #[test]
 fn rejects_an_obs_import_without_dry_run() {
-    let output = Command::new(env!("CARGO_BIN_EXE_midulive"))
+    let output = Command::new(env!("CARGO_BIN_EXE_jhonlive"))
         .arg("--import-obs")
         .output()
         .unwrap();

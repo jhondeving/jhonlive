@@ -22,8 +22,92 @@ mod ui_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod linux_ui_tests {
     use super::{apply_theme, bind_keys, dialogs, main_view};
-    use crate::config::Config;
+    use crate::config::{Canvas, Config};
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+
+    fn open_studio(cx: &mut TestAppContext, mut config: Config) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<main_view::Shell>) {
+        let dir = std::env::temp_dir().join(format!("jhonlive-ui-test-{}", std::process::id()));
+        crate::config::use_test_dir(dir);
+        config.audio.mic_enabled = false;
+        config.audio.system_enabled = false;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_theme(cx);
+            bind_keys(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| main_view::Shell::new(config, window, cx))
+            })
+        }).expect("abrir el estudio")
+    }
+
+    #[gpui_kit::test]
+    fn studio_rail_keeps_canvas_controls_and_dock_inside_the_window(cx: &mut TestAppContext) {
+        let mut config = Config::default();
+        config.vertical.enabled = true;
+        config.ui.dock_columns = vec![330., 260., 440., 310., 300.];
+        let (handle, shell) = open_studio(cx, config);
+        let main = shell.read_with(cx, |shell, _| shell.main().clone());
+        let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        cx.update(|window, _| window.resize(gpui_kit::size(gpui_kit::px(1040.), gpui_kit::px(640.))));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let rail = cx.debug_bounds("studio-rail").expect("barra lateral");
+        assert_eq!(rail.origin.y, gpui_kit::px(0.), "sin franja sobre la barra lateral");
+        let horizontal = cx.debug_bounds("canvas-main").expect("botón horizontal");
+        let vertical = cx.debug_bounds("canvas-vertical").expect("botón vertical");
+        let scenes = cx.debug_bounds("panel-Escenas").expect("panel de escenas");
+        let controls = cx.debug_bounds("panel-Controles").expect("panel de controles");
+        let status = cx.debug_bounds("status-bar").expect("barra de estado");
+        let video = shell.read_with(&cx, |shell, cx| shell.preview_canvas_rect(Canvas::Main, cx)).unwrap();
+        let cards = ["panel-Escenas", "panel-Fuentes", "panel-Mezclador de audio", "panel-Destinos", "panel-Controles"]
+            .map(|id| cx.debug_bounds(id).expect(id));
+        for pair in cards.windows(2) {
+            assert!(pair[1].origin.x - pair[0].right() >= gpui_kit::px(8.), "separación entre tarjetas");
+        }
+        assert!(status.origin.y - controls.bottom() >= gpui_kit::px(8.), "margen bajo las tarjetas");
+        assert!(horizontal.bottom() <= vertical.origin.y, "controles en una columna");
+        assert!(horizontal.right() < video.origin.x && horizontal.right() < scenes.origin.x);
+        assert!(status.origin.x < horizontal.origin.x && status.right() >= controls.right());
+        assert!(video.bottom() <= scenes.origin.y && controls.bottom() <= status.origin.y);
+
+        cx.simulate_click(horizontal.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        main.read_with(&cx, |m, _| assert_eq!(m.shown_canvases(), [Canvas::Vertical]));
+        cx.simulate_click(vertical.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        main.read_with(&cx, |m, _| assert_eq!(m.shown_canvases(), [Canvas::Vertical]));
+        cx.simulate_click(horizontal.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        main.read_with(&cx, |m, _| assert_eq!(m.shown_canvases(), Canvas::ALL));
+    }
+
+    #[gpui_kit::test]
+    fn preview_and_meter_updates_keep_linux_dock_views_cached(cx: &mut TestAppContext) {
+        let (handle, shell) = open_studio(cx, Config::default());
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                let _ = window.draw(cx);
+            }).unwrap();
+        };
+        draw(cx);
+        draw(cx);
+        let renders = |cx: &mut TestAppContext| {
+            shell.read_with(cx, |shell, cx| (shell.dock_renders(cx), shell.dock_panel_renders(cx)))
+        };
+        let initial = renders(cx);
+        assert!(initial.1.into_iter().all(|n| n > 0));
+        let meters = shell.read_with(cx, |shell, _| shell.dock_meters());
+        for _ in 0..3 {
+            meters.update(cx, |_, cx| cx.notify());
+            draw(cx);
+            shell.update(cx, |shell, cx| shell.notify_preview(cx));
+            draw(cx);
+        }
+        assert_eq!(renders(cx), initial);
+    }
 
     #[gpui_kit::test]
     fn shared_window_draws_without_opening_the_capture_portal(cx: &mut TestAppContext) {

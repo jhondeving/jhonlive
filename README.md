@@ -14,8 +14,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/jhonlive-preview.jpg" alt="JhonLive en Linux" width="100%" />
+  <img src="docs/jhonlive-preview.png" alt="JhonLive 0.2.0 en Linux: barra lateral, dos lienzos y paneles en tarjetas" width="100%" />
 </p>
+
+**Novedades de la versión 0.2.0:** el estudio de Linux estrena barra lateral, vistas horizontal y vertical sin franja superior y cinco paneles inferiores en tarjetas redimensionables.
 
 ---
 
