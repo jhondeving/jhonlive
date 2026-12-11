@@ -10,14 +10,17 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
-use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
+use cosmic_text::{Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
 use futures_util::StreamExt;
 use gst::prelude::*;
 use gstreamer as gst;
 use parking_lot::Mutex;
 
 use super::browser;
-use crate::config::{BrowserSource, Scene, Source, SourceKind};
+use crate::config::{
+    BackgroundMode, BackgroundStyle, BrowserSource, CountdownFont, CountdownWeight, Scene, Source, SourceKind,
+    TextAlignment, TextAppearance,
+};
 use crate::linux::{self, CaptureSource};
 
 /// Fotograma inmutable en BGRA listo para componer en el lienzo.
@@ -70,7 +73,8 @@ enum SourceKey {
     Image(String),
     Video { path: String, looping: bool, muted: bool },
     Color(u32),
-    Text { text: String, size_x10: u32, rgb: u32 },
+    Background { rgb: u32, style: BackgroundStyle },
+    Text { text: String, size_x10: u32, rgb: u32, appearance: TextAppearance },
     Countdown { text: String, size_x10: u32, rgb: u32 },
     Browser(BrowserSource),
 }
@@ -85,9 +89,17 @@ impl SourceKey {
             SourceKind::Video { path, looping, muted } => {
                 Some(Self::Video { path: path.clone(), looping: *looping, muted: *muted })
             }
-            SourceKind::Color { rgb } => Some(Self::Color(*rgb)),
+            SourceKind::Color { rgb } => Some(match source.background {
+                Some(style) => Self::Background { rgb: *rgb, style },
+                None => Self::Color(*rgb),
+            }),
             SourceKind::Text { text, size, rgb } => {
-                Some(Self::Text { text: text.clone(), size_x10: (*size * 10.0).round() as u32, rgb: *rgb })
+                Some(Self::Text {
+                    text: text.clone(),
+                    size_x10: (*size * 10.0).round() as u32,
+                    rgb: *rgb,
+                    appearance: source.text_appearance,
+                })
             }
             SourceKind::Countdown(c) => Some(Self::Countdown {
                 text: c.display_text(now_ms),
@@ -259,8 +271,18 @@ impl SourceManager {
                 slot.set(frame);
                 None
             }
-            SourceKey::Text { text, size_x10, rgb } | SourceKey::Countdown { text, size_x10, rgb } => {
-                let frame = render_text_bgra(&mut self.font_system, &mut self.swash_cache, text, *size_x10 as f32 / 10.0, *rgb);
+            SourceKey::Background { rgb, style } => {
+                slot.set(render_background(*rgb, *style));
+                None
+            }
+            SourceKey::Text { text, size_x10, rgb, .. } | SourceKey::Countdown { text, size_x10, rgb } => {
+                let appearance = match &key {
+                    SourceKey::Text { appearance, .. } => *appearance,
+                    _ => TextAppearance::default(),
+                };
+                let frame = render_text_bgra(
+                    &mut self.font_system, &mut self.swash_cache, text, *size_x10 as f32 / 10.0, *rgb, appearance,
+                );
                 slot.set(frame);
                 None
             }
@@ -281,6 +303,45 @@ impl Drop for SourceManager {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn render_background(rgb: u32, style: BackgroundStyle) -> Arc<SourceFrame> {
+    let channels = |color: u32| [(color & 255) as u8, ((color >> 8) & 255) as u8, ((color >> 16) & 255) as u8, 255];
+    let start = channels(rgb);
+    if style.mode == BackgroundMode::Solid {
+        return Arc::new(SourceFrame { width: 16, height: 16, bgra: start.repeat(16 * 16) });
+    }
+    let end = channels(style.edge_rgb);
+    let middle = style.middle_rgb.map(channels);
+    // Se escala al rectángulo de la capa, independientemente de su orientación.
+    const SIZE: u32 = 384;
+    let (sin, cos) = f32::from(style.angle % 360).to_radians().sin_cos();
+    let span = cos.abs() + sin.abs();
+    let cx = f32::from(style.center_x.min(100)) / 100.0;
+    let cy = f32::from(style.center_y.min(100)) / 100.0;
+    let radius = f32::from(style.radius.clamp(1, 100)) / 100.0;
+    let mut bgra = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for y in 0..SIZE {
+        let ny = y as f32 / (SIZE - 1) as f32;
+        for x in 0..SIZE {
+            let nx = x as f32 / (SIZE - 1) as f32;
+            let amount = if style.mode == BackgroundMode::Radial {
+                let t = ((nx - cx).hypot(ny - cy) / radius).min(1.0);
+                t * t * (3.0 - 2.0 * t)
+            } else {
+                (0.5 + ((nx - 0.5) * cos + (ny - 0.5) * sin) / span).clamp(0.0, 1.0)
+            };
+            let (from, to, amount) = match middle {
+                Some(middle) if amount < 0.5 => (start, middle, amount * 2.0),
+                Some(middle) => (middle, end, amount * 2.0 - 1.0),
+                None => (start, end, amount),
+            };
+            bgra.extend(from.into_iter().zip(to).map(|(a, b)| {
+                (f32::from(a) + (f32::from(b) - f32::from(a)) * amount).round() as u8
+            }));
+        }
+    }
+    Arc::new(SourceFrame { width: SIZE, height: SIZE, bgra })
 }
 
 /// Genera un fondo degradado de estudio (malla radial dual sobre base oscura
@@ -362,6 +423,7 @@ fn render_text_bgra(
     text: &str,
     size: f32,
     rgb: u32,
+    appearance: TextAppearance,
 ) -> Arc<SourceFrame> {
     let font_size = size.clamp(12.0, 240.0);
     let line_height = (font_size * 1.25).ceil();
@@ -370,7 +432,21 @@ fn render_text_bgra(
     let r = ((rgb >> 16) & 0xFF) as u8;
     let g = ((rgb >> 8) & 0xFF) as u8;
     let b = (rgb & 0xFF) as u8;
-    let attrs = Attrs::new().family(Family::SansSerif).color(Color::rgb(r, g, b));
+    let family = match appearance.font {
+        CountdownFont::System | CountdownFont::Rounded => Family::SansSerif,
+        CountdownFont::Serif => Family::Serif,
+        CountdownFont::Mono => Family::Monospace,
+    };
+    let weight = match appearance.weight {
+        CountdownWeight::Regular => Weight::NORMAL,
+        CountdownWeight::Semibold => Weight::SEMIBOLD,
+        CountdownWeight::Bold => Weight::BOLD,
+        CountdownWeight::Black => Weight::BLACK,
+    };
+    let mut attrs = Attrs::new().family(family).weight(weight).color(Color::rgb(r, g, b));
+    if appearance.tracking != 0 {
+        attrs = attrs.letter_spacing(f32::from(appearance.tracking.clamp(-10, 30)) / 100.0);
+    }
     let content = if text.is_empty() { " " } else { text };
     buffer.set_text(content, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(font_system, false);
@@ -381,34 +457,45 @@ fn render_text_bgra(
         max_w = max_w.max(run.line_w);
         lines += 1;
     }
+    if let Some(alignment) = match appearance.alignment {
+        TextAlignment::Natural => None,
+        TextAlignment::Center => Some(Align::Center),
+        TextAlignment::Right => Some(Align::Right),
+    } {
+        buffer.set_text(content, &attrs, Shaping::Advanced, Some(alignment));
+        buffer.set_size(Some((max_w.ceil() + 1.0).clamp(1.0, 1920.0)), None);
+        buffer.shape_until_scroll(font_system, false);
+    }
     let pad = 16u32;
     let width = ((max_w.ceil() as u32) + pad * 2).clamp(32, 1920);
     let height = ((lines.max(1) as u32) * (line_height as u32) + pad * 2).clamp(32, 1080);
     let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
 
     // Sombra suave bajo el texto para legibilidad sobre cualquier fondo.
-    buffer.draw(font_system, swash_cache, Color::rgb(0, 0, 0), |x, y, w, h, color| {
-        let a = ((color.a() as u32 * 165) / 255) as u8;
-        if a == 0 {
-            return;
-        }
-        let px_x = x + pad as i32 + 2;
-        let px_y = y + pad as i32 + 3;
-        for dy in 0..h as i32 {
-            let yy = px_y + dy;
-            if yy < 0 || yy >= height as i32 {
-                continue;
+    if appearance.shadow {
+        buffer.draw(font_system, swash_cache, Color::rgb(0, 0, 0), |x, y, w, h, color| {
+            let a = ((color.a() as u32 * 165) / 255) as u8;
+            if a == 0 {
+                return;
             }
-            for dx in 0..w as i32 {
-                let xx = px_x + dx;
-                if xx < 0 || xx >= width as i32 {
+            let px_x = x + pad as i32 + 2;
+            let px_y = y + pad as i32 + 3;
+            for dy in 0..h as i32 {
+                let yy = px_y + dy;
+                if yy < 0 || yy >= height as i32 {
                     continue;
                 }
-                let idx = ((yy as usize) * (width as usize) + (xx as usize)) * 4;
-                bgra[idx + 3] = bgra[idx + 3].saturating_add(a);
+                for dx in 0..w as i32 {
+                    let xx = px_x + dx;
+                    if xx < 0 || xx >= width as i32 {
+                        continue;
+                    }
+                    let idx = ((yy as usize) * (width as usize) + (xx as usize)) * 4;
+                    bgra[idx + 3] = bgra[idx + 3].saturating_add(a);
+                }
             }
-        }
-    });
+        });
+    }
 
     buffer.draw(font_system, swash_cache, Color::rgb(r, g, b), |x, y, w, h, color| {
         let a = color.a();
@@ -847,6 +934,73 @@ fn run_video_file(path: &str, looping: bool, muted: bool, slot: &Arc<SourceSlot>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_middle_color_is_visible_in_a_linear_gradient() {
+        let style: BackgroundStyle = serde_json::from_value(serde_json::json!({
+            "mode": "Linear", "angle": 0, "edge_rgb": 0, "middle_rgb": 0xc08040
+        })).unwrap();
+        let frame = render_background(0, style);
+        let pixel_at = |x| {
+            let i = ((frame.height / 2 * frame.width + x) * 4) as usize;
+            &frame.bgra[i..i + 4]
+        };
+        assert_eq!(pixel_at(0), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(frame.width - 1), [0, 0, 0, 255]);
+        let midpoint = pixel_at(frame.width / 2);
+        assert!(midpoint.iter().zip([0x40, 0x80, 0xc0, 255]).all(|(actual, expected)| actual.abs_diff(expected) <= 1), "{midpoint:?}");
+    }
+
+    #[test]
+    fn radial_background_survives_loading_and_updates_its_pixels() {
+        let mut scene = Scene::new("Escena");
+        let source = Source::new("Fondo", SourceKind::Color { rgb: 0xffcb80 }, (1920, 1080));
+        let id = source.id;
+        let mut saved = serde_json::to_value(&source).unwrap();
+        saved["background"] = serde_json::json!({
+            "mode": "Radial", "edge_rgb": 0x151316, "center_x": 25, "center_y": 25, "radius": 65
+        });
+        scene.sources.push(serde_json::from_value(saved).unwrap());
+        let mut sources = SourceManager::new();
+        sources.sync(std::slice::from_ref(&scene), &scene, false);
+        let (first, _) = sources.frame(id).unwrap();
+        let pixel = |frame: &SourceFrame, x: u32, y: u32| {
+            let offset = ((y * frame.width + x) * 4) as usize;
+            <[u8; 4]>::try_from(&frame.bgra[offset..offset + 4]).unwrap()
+        };
+        assert_eq!(pixel(&first, first.width - 1, first.height - 1), [0x16, 0x13, 0x15, 255]);
+        sources.sync(std::slice::from_ref(&scene), &scene, false);
+        assert!(Arc::ptr_eq(&first, &sources.frame(id).unwrap().0));
+        let mut saved = serde_json::to_value(&scene.sources[0]).unwrap();
+        saved["background"]["edge_rgb"] = serde_json::json!(0x231d1b);
+        scene.sources[0] = serde_json::from_value(saved).unwrap();
+        sources.sync(std::slice::from_ref(&scene), &scene, false);
+        let (second, _) = sources.frame(id).unwrap();
+        assert_eq!(pixel(&second, second.width - 1, second.height - 1), [0x1b, 0x1d, 0x23, 255]);
+    }
+
+    #[test]
+    fn text_appearance_is_saved_and_invalidates_the_raster() {
+        let mut scene = Scene::new("Escena");
+        let source = Source::new("Título", SourceKind::Text {
+            text: "Título de prueba".to_string(), size: 56., rgb: 0xfff5e4,
+        }, (1920, 1080));
+        let id = source.id;
+        let saved = serde_json::to_value(&source).unwrap();
+        assert!(saved.get("text_appearance").is_none());
+        scene.sources.push(serde_json::from_value(saved).unwrap());
+        let mut sources = SourceManager::new();
+        sources.sync(std::slice::from_ref(&scene), &scene, false);
+        let (plain, _) = sources.frame(id).unwrap();
+        scene.sources[0].text_appearance.tracking = 25;
+        let saved = serde_json::to_string(&scene.sources[0]).unwrap();
+        scene.sources[0] = serde_json::from_str(&saved).unwrap();
+        assert_eq!(scene.sources[0].text_appearance.tracking, 25);
+        sources.sync(std::slice::from_ref(&scene), &scene, false);
+        let (styled, _) = sources.frame(id).unwrap();
+        assert!(styled.width > plain.width);
+        assert_ne!(styled.bgra, plain.bgra);
+    }
     use crate::config::Countdown;
 
     #[test]

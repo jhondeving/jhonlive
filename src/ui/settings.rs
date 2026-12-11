@@ -1,23 +1,21 @@
 //! Ventana de ajustes: destinos de emisión, codificador, vídeo, audio y grabación.
 
 use super::main_view::{MainView, on};
-use super::palette;
+use super::{AppIcon, palette};
 use crate::i18n::tr;
 use crate::config::{
     AUDIO_BITRATES, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, MouseAction, Platform, RESOLUTIONS,
-    RateControl,
-    RecordCodec, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient,
+    RateControl, RecordCodec, RecordQuality, StageBackground, ThemePreset, UiAppearance, UiDensity, UiFont,
+    VERTICAL_RESOLUTIONS, YouTubeClient,
 };
 use crate::engine::devices::{self, DeviceInfo};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -32,6 +30,8 @@ struct DestInputs {
 pub struct SettingsView {
     main: Entity<MainView>,
     tab: usize,
+    /// Destino desplegado en Emisión (sólo uno a la vez).
+    expanded: Option<u64>,
     dests: Vec<DestInputs>,
     bitrate: Entity<InputState>,
     vertical_bitrate: Entity<InputState>,
@@ -48,6 +48,15 @@ pub fn open(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
 }
 
 pub fn open_tab(m: &mut MainView, tab: usize, window: &mut Window, cx: &mut Context<MainView>) {
+    open_with(m, tab, None, window, cx);
+}
+
+/// Abre Ajustes → Emisión con el destino `id` desplegado (para ponerle la clave).
+pub fn open_destination(m: &mut MainView, id: u64, window: &mut Window, cx: &mut Context<MainView>) {
+    open_with(m, 0, Some(id), window, cx);
+}
+
+fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut Window, cx: &mut Context<MainView>) {
     if window.has_active_dialog(cx) {
         return;
     }
@@ -58,51 +67,35 @@ pub fn open_tab(m: &mut MainView, tab: usize, window: &mut Window, cx: &mut Cont
     let live = m.live_signal.clone();
     let view = cx.new(|cx| {
         let mut view = SettingsView::new(main, twitch, youtube, live, &config, window, cx);
-        view.tab = tab.min(TAB_COUNT - 1);
+        view.tab = tab.min(SECTIONS - 1);
+        view.expanded = expanded;
         view
     });
     // La capa del diálogo se reconstruye con cada frame de la ventana (el preview
-    // pinta 30-60 por segundo): pestañas y cuerpo van cacheados y sólo se rehacen al cambiar.
-    let tabs = cx.new(|cx| SettingsTabs { _sub: cx.observe(&view, |_, _, cx| cx.notify()), view: view.clone() });
-    let tabs = cx.new(|_| super::measured::Measured::new(tabs));
-    window.open_dialog(cx, move |dialog, _, cx| {
-        dialog
-            .title(tr("Ajustes", "Settings"))
-            .w(px(780.))
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(super::measured::Measured::element(&tabs, cx))
-                    .child(AnyView::from(view.clone()).cached(StyleRefinement::default().w_full().h(px(BODY_HEIGHT)))),
-            )
-            .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.primary().label(tr("Hecho", "Done")))))
+    // pinta 30-60 por segundo): barra lateral y cuerpo van cacheados y sólo se rehacen al cambiar.
+    let nav = cx.new(|cx| SettingsNav { _sub: cx.observe(&view, |_, _, cx| cx.notify()), view: view.clone() });
+    window.open_dialog(cx, move |dialog, window, _| {
+        let height = (window.viewport_size().height - px(80.)).min(px(DIALOG_HEIGHT)).max(px(360.));
+        dialog.w(px(DIALOG_WIDTH)).p_0().child(
+            h_flex()
+                .h(height)
+                .child(AnyView::from(nav.clone()).cached(StyleRefinement::default().flex_none().w(px(NAV_WIDTH)).h_full()))
+                .child(AnyView::from(view.clone()).cached(StyleRefinement::default().flex_1().min_w_0().h_full())),
+        )
     });
 }
 
-/// Pestañas de Ajustes (cacheadas aparte del cuerpo).
-struct SettingsTabs {
-    view: Entity<SettingsView>,
-    _sub: Subscription,
+const SECTIONS: usize = 7;
+const DIALOG_WIDTH: f32 = 880.;
+const DIALOG_HEIGHT: f32 = 640.;
+const NAV_WIDTH: f32 = 208.;
+
+fn lucide(name: &'static str) -> Icon {
+    Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
 }
 
-impl Render for SettingsTabs {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = self.view.clone();
-        TabBar::new("settings-tabs")
-            .segmented()
-            .selected_index(self.view.read(cx).tab)
-            .children(tabs().map(|label| Tab::new().label(label)))
-            .on_click(move |ix: &usize, _, cx| {
-                view.update(cx, |this, cx| {
-                    this.tab = *ix;
-                    cx.notify();
-                });
-            })
-    }
-}
-
-/// Pestañas de Ajustes, en el idioma actual.
-fn tabs() -> [&'static str; 6] {
+/// Secciones de Ajustes, en el idioma actual y en el orden de la barra lateral.
+fn tabs() -> [&'static str; SECTIONS] {
     [
         tr("Emisión", "Stream"),
         tr("Salida", "Output"),
@@ -110,10 +103,100 @@ fn tabs() -> [&'static str; 6] {
         tr("Audio", "Audio"),
         tr("Grabación", "Recording"),
         tr("General", "General"),
+        tr("Apariencia", "Appearance"),
     ]
 }
-const TAB_COUNT: usize = 6;
-const BODY_HEIGHT: f32 = 470.;
+
+/// Lo que se ajusta en cada sección, bajo su título.
+fn section_lead(ix: usize) -> &'static str {
+    match ix {
+        0 => tr("Adónde va el directo y con qué clave.", "Where your stream goes, and with which key."),
+        1 => tr("Cómo se codifican el vídeo y el audio de la emisión.", "How the stream's video and audio are encoded."),
+        2 => tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas."),
+        3 => tr("Micrófono y audio del sistema.", "Microphone and system audio."),
+        4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
+        5 => tr("Idioma y botones del ratón.", "Language and mouse buttons."),
+        _ => tr("Paleta de colores, tipografía, densidad y fondo del escenario.", "Color palette, typography, density and stage background."),
+    }
+}
+
+fn section_icon(ix: usize) -> Icon {
+    match ix {
+        0 => AppIcon::Radio.icon(),
+        1 => lucide("settings-2"),
+        2 => AppIcon::Monitor.icon(),
+        3 => AppIcon::Volume.icon(),
+        4 => AppIcon::Record.icon(),
+        5 => lucide("settings"),
+        _ => Icon::new(IconName::Palette),
+    }
+}
+
+/// Barra lateral de Ajustes (cacheada aparte del cuerpo).
+struct SettingsNav {
+    view: Entity<SettingsView>,
+    _sub: Subscription,
+}
+
+impl Render for SettingsNav {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = self.view.read(cx);
+        let selected = view.tab;
+        let active = view.main.read(cx).config.destinations.iter().filter(|d| d.enabled).count();
+        let theme = cx.theme();
+        let radius = theme.radius_lg - px(1.);
+        v_flex()
+            .size_full()
+            .px_3()
+            .pt_5()
+            .pb_4()
+            .gap_0p5()
+            .bg(theme.title_bar)
+            .border_r_1()
+            .border_color(theme.border)
+            .rounded_tl(radius)
+            .rounded_bl(radius)
+            .child(div().px_2().pb_4().text_lg().font_semibold().child(tr("Ajustes", "Settings")))
+            .children((0..SECTIONS).map(|ix| {
+                let on = ix == selected;
+                let view = self.view.clone();
+                h_flex()
+                    .id(("settings-section", ix))
+                    .debug_selector(move || format!("settings-section-{ix}"))
+                    .h(px(34.))
+                    .px_2p5()
+                    .gap_2p5()
+                    .rounded(theme.radius)
+                    .text_sm()
+                    .cursor_pointer()
+                    .map(|el| {
+                        if on {
+                            el.bg(palette::row_selected()).text_color(theme.foreground).font_medium()
+                        } else {
+                            el.text_color(theme.muted_foreground)
+                                .hover(|s| s.bg(palette::row_hover()).text_color(theme.foreground))
+                        }
+                    })
+                    .child(section_icon(ix).size(px(16.)).text_color(if on { palette::accent() } else { theme.muted_foreground }))
+                    .child(div().flex_1().child(tabs()[ix]))
+                    .when(ix == 0 && active > 0, |el| {
+                        el.child(
+                            div()
+                                .px_1p5()
+                                .rounded_full()
+                                .bg(palette::ok().opacity(0.14))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(palette::ok())
+                                .child(active.to_string()),
+                        )
+                    })
+                    .on_click(move |_, _, cx| view.update(cx, |this, cx| this.set_tab(ix, cx)))
+            }))
+            .child(div().flex_1())
+            .child(div().px_2().text_xs().text_color(theme.muted_foreground).child(concat!("JhonLive ", env!("CARGO_PKG_VERSION"))))
+    }
+}
 
 impl SettingsView {
     fn new(
@@ -214,6 +297,7 @@ impl SettingsView {
         let mut this = Self {
             main,
             tab: 0,
+            expanded: None,
             dests: Vec::new(),
             bitrate,
             vertical_bitrate,
@@ -308,25 +392,46 @@ impl SettingsView {
         }
     }
 
+    fn set_tab(&mut self, tab: usize, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            cx.notify();
+        }
+    }
+
+    fn toggle_dest(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.expanded = if self.expanded == Some(id) { None } else { Some(id) };
+        cx.notify();
+    }
+
     fn add_vertical(&mut self, platform: Platform, window: &mut Window, cx: &mut Context<Self>) {
         let dest = self.main.update(cx, |m, cx| {
             let dest = m.config.add_vertical_destination(platform);
             m.settings_changed(cx);
             dest
         });
+        let id = dest.id;
         self.add_dest_inputs(&dest, window, cx);
+        self.expanded = Some(id);
+        cx.notify();
     }
 
     fn add_custom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dest = Destination::new(Platform::Custom);
+        let id = dest.id;
         self.add_dest_inputs(&dest, window, cx);
         self.main.update(cx, |m, cx| {
             m.config.destinations.push(dest);
             m.settings_changed(cx);
         });
+        self.expanded = Some(id);
+        cx.notify();
     }
 
     fn remove_dest(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.expanded == Some(id) {
+            self.expanded = None;
+        }
         self.dests.retain(|d| d.id != id);
         self.main.update(cx, |m, cx| {
             m.config.destinations.retain(|d| d.id != id);
@@ -546,15 +651,118 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
         })
 }
 
+/// Título de un grupo de ajustes, en mayúsculas sobre su tarjeta.
+fn group_title(title: &'static str, cx: &App) -> Div {
+    div().px_1().text_xs().font_semibold().text_color(cx.theme().muted_foreground).child(title.to_uppercase())
+}
+
+/// Tarjeta con una fila por ajuste, separadas por una línea.
+fn card(rows: impl IntoIterator<Item = AnyElement>, cx: &App) -> Div {
+    let theme = cx.theme();
+    v_flex().rounded(theme.radius_lg).border_1().border_color(theme.border).bg(palette::panel()).children(
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, row)| div().when(i > 0, |el| el.border_t_1().border_color(theme.border)).child(row)),
+    )
+}
+
+/// Grupo de ajustes: su título y la tarjeta con sus filas.
+fn group(title: &'static str, rows: impl IntoIterator<Item = AnyElement>, cx: &App) -> Div {
+    v_flex().gap_2().child(group_title(title, cx)).child(card(rows, cx))
+}
+
+/// Fila de un ajuste: el nombre y su explicación a la izquierda, el control a la derecha.
+fn row(label: impl Into<SharedString>, hint: Option<&'static str>, control: impl IntoElement, cx: &App) -> AnyElement {
+    h_flex()
+        .gap_6()
+        .px_4()
+        .py_3()
+        .min_h(px(52.))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(div().text_sm().child(label.into()))
+                .when_some(hint, |el, hint| el.child(div().text_xs().text_color(cx.theme().muted_foreground).child(hint))),
+        )
+        .child(h_flex().flex_none().max_w(px(340.)).justify_end().child(control))
+        .into_any_element()
+}
+
+/// Campo con su nombre encima, dentro de un destino desplegado.
+fn labeled(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
+    v_flex()
+        .gap_1p5()
+        .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child(label))
+        .child(control)
+}
+
+/// Nota bajo un grupo.
+fn footnote(text: impl Into<SharedString>, cx: &App) -> Div {
+    div().px_1().text_xs().text_color(cx.theme().muted_foreground).child(text.into())
+}
+
+/// Etiqueta pequeña de una opción activa en un destino (modo prueba, Enhanced Broadcasting).
+fn tag(text: &'static str, color: Hsla) -> Div {
+    div().px_1p5().py_0p5().rounded(px(4.)).bg(color.opacity(0.14)).text_xs().font_medium().text_color(color).child(text)
+}
+
+/// Lienzo que recibe un destino, con su icono.
+fn canvas_chip(canvas: Canvas, cx: &App) -> Div {
+    let muted = cx.theme().muted_foreground;
+    let icon = match canvas {
+        Canvas::Main => AppIcon::Monitor.icon(),
+        Canvas::Vertical => AppIcon::Smartphone.icon(),
+    };
+    h_flex()
+        .flex_none()
+        .gap_1()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(4.))
+        .bg(cx.theme().muted)
+        .text_xs()
+        .text_color(muted)
+        .child(icon.size(px(12.)).text_color(muted))
+        .child(canvas.label())
+}
+
+fn dest_status(dest: &Destination, sending_video: bool, cx: &App) -> (&'static str, Hsla) {
+    if dest.platform == Platform::TikTok {
+        if sending_video {
+            (tr("Enviando vídeo", "Sending video"), palette::ok())
+        } else if dest.is_configured() {
+            (tr("Listo para enviar", "Ready to send"), palette::ok())
+        } else {
+            (tr("Sin configurar", "Not set up"), cx.theme().muted_foreground)
+        }
+    } else if dest.is_configured() {
+        if dest.enabled {
+            (tr("Activo", "On"), palette::ok())
+        } else {
+            (tr("Listo", "Ready"), cx.theme().muted_foreground)
+        }
+    } else if dest.server.trim().is_empty() {
+        (tr("Sin configurar", "Not set up"), cx.theme().muted_foreground)
+    } else {
+        (tr("Falta la clave", "Missing key"), palette::warn())
+    }
+}
+
 fn notice(text: &'static str, cx: &App) -> Div {
-    div()
+    h_flex()
+        .gap_2()
         .px_3()
-        .py_2()
-        .rounded(cx.theme().radius)
-        .bg(palette::warn().opacity(0.12))
+        .py_2p5()
+        .rounded(cx.theme().radius_lg)
+        .border_1()
+        .border_color(palette::warn().opacity(0.25))
+        .bg(palette::warn().opacity(0.08))
         .text_color(palette::warn())
         .text_xs()
-        .child(text)
+        .child(Icon::new(IconName::TriangleAlert).size(px(14.)).flex_none())
+        .child(div().flex_1().child(text))
 }
 
 impl SettingsView {
@@ -563,217 +771,62 @@ impl SettingsView {
         let m = main.read(cx);
         let auto_reconnect = m.config.output.auto_reconnect;
         let dests: Vec<Destination> = m.config.destinations.clone();
-        let twitch = m.twitch.clone();
-        let youtube = m.youtube.clone();
-        let twitch_connected = m.config.twitch.is_some();
-        let first_twitch = m.config.primary_destination(Platform::Twitch).map(|d| d.id);
         let first_youtube = m.config.primary_destination(Platform::YouTube).map(|d| d.id);
         let has_youtube_vertical = dests.iter().any(|d| d.platform == Platform::YouTube && Some(d.id) != first_youtube);
-        let theme = cx.theme().clone();
-        let vertical_on = m.config.vertical.enabled;
-        let cards = dests.iter().enumerate().filter_map(|(ix, dest)| {
-            let inputs = self.dests.iter().find(|d| d.id == dest.id)?;
-            let id = dest.id;
-            let custom = dest.platform == Platform::Custom;
-            // Las cuentas se vinculan al destino principal de su plataforma.
-            let linked = cfg!(target_os = "macos") && first_twitch == Some(id);
-            let linked_youtube = cfg!(target_os = "macos") && first_youtube == Some(id);
-            // Señal extra de una plataforma (p. ej. YouTube vertical): con nombre propio y se puede borrar.
-            let extra = !custom && Some(id) != m.config.primary_destination(dest.platform).map(|d| d.id);
-            let named = custom || extra;
-            // En YouTube la clave elige el directo programado: se puede cambiar siempre.
-            let key_from_account = linked && twitch_connected;
-            let is_tiktok = dest.platform == Platform::TikTok;
-            let sending_video = m.dest_stats(id).and_then(|s| s.state.as_ref()) == Some(&crate::engine::DestState::Live);
-            let validation_error = dest.validation_error();
-            let tiktok_empty = is_tiktok && dest.server.trim().is_empty() && dest.key.trim().is_empty();
-            let (status_badge, status_color) = if is_tiktok {
-                if sending_video {
-                    (Some(tr("Enviando vídeo", "Sending video")), palette::ok())
-                } else if dest.is_configured() {
-                    (Some(tr("Listo para enviar", "Ready to send")), theme.muted_foreground)
-                } else {
-                    (Some(tr("Sin configurar", "Not set up")), theme.muted_foreground)
-                }
-            } else if !dest.is_configured() {
-                (Some(tr("Sin configurar", "Not set up")), theme.muted_foreground)
-            } else {
-                (None, theme.muted_foreground)
-            };
-            Some(
+        let active = dests.iter().filter(|d| d.enabled).count();
+        let last = dests.len().saturating_sub(1);
+        let rows: Vec<AnyElement> =
+            dests.iter().enumerate().filter_map(|(ix, dest)| self.dest_row(ix, ix == 0, ix == last, dest, cx)).collect();
+        let add_custom = Button::new("add-custom")
+            .outline()
+            .small()
+            .icon(IconName::Plus)
+            .label(tr("Añadir RTMP personalizado", "Add custom RTMP"))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_custom(window, cx)));
+        let add_youtube_vertical = Button::new("add-youtube-vertical")
+            .outline()
+            .small()
+            .icon(IconName::Plus)
+            .label(tr("Añadir YouTube vertical", "Add YouTube vertical"))
+            .tooltip(tr(
+                "Un segundo directo en YouTube, con otra clave, que recibe el lienzo vertical",
+                "A second YouTube stream, with its own key, that gets the vertical canvas",
+            ))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_vertical(Platform::YouTube, window, cx)));
+        let cx: &App = cx;
+        v_flex()
+            .gap_6()
+            .child(
                 v_flex()
                     .gap_2()
-                    .p_3()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(palette::panel())
                     .child(
                         h_flex()
-                            .gap_2()
-                            .child(super::platform_logo(dest.platform, theme.muted_foreground))
-                            .child(div().text_sm().font_semibold().child(if extra { dest.name.clone() } else { dest.platform.label().to_string() }))
+                            .child(group_title(tr("Destinos", "Destinations"), cx))
                             .child(div().flex_1())
-                            .when_some(status_badge, |el, label| {
-                                el.child(div().text_xs().text_color(status_color).child(label))
-                            })
-                            .child(
-                                Switch::new(("settings-dest", ix))
-                                    .small()
-                                    .checked(dest.enabled)
-                                    .disabled(!dest.is_configured())
-                                    .on_change(on(&main, move |m, on: &bool, window, cx| {
-                                        m.set_destination_enabled(id, *on, window, cx)
-                                    })),
-                            )
-                            .when(named, |el| {
-                                el.child(
-                                    Button::new(("settings-dest-del", ix))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Delete)
-                                        .tooltip(tr("Eliminar destino", "Remove destination"))
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_dest(id, cx))),
-                                )
-                            }),
+                            .child(footnote(trf!("{active} de {} activos", "{active} of {} on", dests.len()), cx)),
                     )
-                    .when(linked, |el| el.child(super::twitch::settings_block(&twitch, &main, cx)))
-                    .when(cfg!(target_os = "macos") && dest.platform == Platform::Twitch && !extra, |el| {
-                        el.child(twitch_block(ix, dest, &main, m, cx))
-                    })
-                    .when(linked_youtube && youtube.read(cx).asks_client(), |el| {
-                        let [id, secret] = &self.youtube_client;
-                        el.child(div().debug_selector(|| "youtube-client-id".into()).child(Input::new(id).small()))
-                            .child(Input::new(secret).small().mask_toggle())
-                    })
-                    .when(linked_youtube, |el| el.child(super::youtube::settings_block(&youtube, &main, cx)))
-                    .when(vertical_on, |el| {
-                        let current = dest.canvas;
-                        let weak = main.downgrade();
-                        el.child(
-                            h_flex()
-                                .gap_2()
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(tr("Lienzo", "Canvas")))
-                                .child(
-                                    Button::new(("settings-dest-canvas", ix))
-                                        .outline()
-                                        .xsmall()
-                                        .label(current.label())
-                                        .dropdown_caret(true)
-                                        .dropdown_menu(move |mut menu, _, _| {
-                                            for canvas in Canvas::ALL {
-                                                let weak = weak.clone();
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(canvas.label())
-                                                        .checked(canvas == current)
-                                                        .on_click(move |_, _, cx| {
-                                                            weak.update(cx, |m, cx| {
-                                                                if let Some(d) = m.config.destinations.iter_mut().find(|d| d.id == id) {
-                                                                    d.canvas = canvas;
-                                                                    m.settings_changed(cx);
-                                                                }
-                                                            })
-                                                            .ok();
-                                                        }),
-                                                );
-                                            }
-                                            menu
-                                        }),
-                                ),
-                        )
-                    })
-                    .when(dest.needs_vertical() && !vertical_on, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(tr(
-                                    "Emite el lienzo vertical: al activar este destino se activa también el lienzo.",
-                                    "Streams the vertical canvas: turning on this destination turns on the canvas too.",
-                                )),
-                        )
-                    })
-                    .when(is_tiktok, |el| {
-                        let url = Platform::TikTok.live_page().unwrap_or("https://livecenter.tiktok.com/producer");
-                        el.child(
-                            h_flex().gap_2().child(
-                                Button::new(("open-tiktok-live-center", ix))
-                                    .outline()
-                                    .xsmall()
-                                    .icon(IconName::ExternalLink)
-                                    .label(tr("Abrir TikTok LIVE Center", "Open TikTok LIVE Center"))
-                                    .on_click(move |_, _, cx| cx.open_url(url)),
-                            ),
-                        )
-                    })
-                    .when(named, |el| el.child(Input::new(&inputs.name).small()))
-                    .child(Input::new(&inputs.server).small())
-                    .when(!key_from_account, |el| el.child(Input::new(&inputs.key).small().mask_toggle()))
-                    .when_some(validation_error, |el, err| {
-                        el.child(div().text_xs().text_color(palette::warn()).child(err))
-                    })
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(dest.platform.hint()))
-                    .when(tiktok_empty, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(tr(
-                                    "¿No ves la URL y la clave? Abre TikTok LIVE Center y comprueba si tu cuenta muestra la opción de emisión con software externo (RTMP). Midulive no puede saber si tu cuenta es elegible solo porque estos campos estén vacíos.",
-                                    "Don't see a server URL and stream key? Open TikTok LIVE Center and check whether your account shows external software (RTMP) streaming. Midulive cannot tell if your account is eligible just because these fields are empty.",
-                                )),
-                        )
-                    }),
+                    .child(card(rows, cx))
+                    .child(h_flex().gap_2().pt_1().child(add_custom).when(!has_youtube_vertical, |el| el.child(add_youtube_vertical))),
             )
-        });
-        v_flex()
-            .gap_3()
-            .children(cards)
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("add-custom")
-                            .outline()
-                            .small()
-                            .icon(IconName::Plus)
-                            .label(tr("Añadir RTMP personalizado", "Add custom RTMP"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_custom(window, cx))),
-                    )
-                    .when(!has_youtube_vertical, |el| {
-                        el.child(
-                            Button::new("add-youtube-vertical")
-                                .outline()
-                                .small()
-                                .icon(IconName::Plus)
-                                .label(tr("Añadir YouTube vertical", "Add YouTube vertical"))
-                                .tooltip(tr(
-                                    "Un segundo directo en YouTube, con otra clave, que recibe el lienzo vertical",
-                                    "A second YouTube stream, with its own key, that gets the vertical canvas",
-                                ))
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.add_vertical(Platform::YouTube, window, cx)
-                                })),
-                        )
-                    }),
-            )
-            .child(field(
-                tr("Reconexión automática", "Auto reconnect"),
-                Some(tr(
-                    "Si un destino se cae, se reintenta sin detener los demás.",
-                    "If a destination drops, it retries without stopping the others.",
-                )),
-                Switch::new("auto-reconnect").checked(auto_reconnect).on_change(on(&main, |m, on: &bool, _, cx| {
-                    m.config.output.auto_reconnect = *on;
-                    m.settings_changed(cx);
-                })),
-                cx,
-            ))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if cfg!(target_os = "macos") {
+                group(
+                    tr("General", "General"),
+                    [row(
+                        tr("Reconexión automática", "Auto reconnect"),
+                        Some(tr(
+                            "Si un destino se cae, se reintenta sin detener los demás.",
+                            "If a destination drops, it retries without stopping the others.",
+                        )),
+                        Switch::new("auto-reconnect").checked(auto_reconnect).on_change(on(&main, |m, on: &bool, _, cx| {
+                            m.config.output.auto_reconnect = *on;
+                            m.settings_changed(cx);
+                        })),
+                        cx,
+                    )],
+                    cx,
+                )
+                .child(footnote(
+                    if cfg!(target_os = "macos") {
                         tr(
                             "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
                             "Keys are stored only on this Mac (file with 600 permissions).",
@@ -783,8 +836,216 @@ impl SettingsView {
                             "Las claves se guardan sólo en este equipo (archivo con permisos 600).",
                             "Keys are stored only on this computer (file with 600 permissions).",
                         )
+                    },
+                    cx,
+                )),
+            )
+    }
+
+    /// Fila de un destino: logo, nombre, lienzo, estado e interruptor. Al pulsarla
+    /// se despliegan su cuenta, su servidor, su clave y sus opciones.
+    fn dest_row(&self, ix: usize, first: bool, last: bool, dest: &Destination, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let inputs = self.dests.iter().find(|d| d.id == dest.id)?;
+        let id = dest.id;
+        let expanded = self.expanded == Some(id);
+        let configured = dest.is_configured();
+        let toggle = cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_dest(id, cx));
+        let switch_changed = cx.listener(move |this, on: &bool, window, cx| {
+            if configured {
+                this.main.update(cx, |m, cx| m.set_destination_enabled(id, *on, window, cx));
+            } else {
+                // Sin clave no se puede activar: se despliega para ponérsela.
+                this.expanded = Some(id);
+                cx.notify();
+            }
+        });
+        let remove = cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_dest(id, cx));
+        let cx: &App = cx;
+        let main = self.main.clone();
+        let m = main.read(cx);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let custom = dest.platform == Platform::Custom;
+        let primary = m.config.primary_destination(dest.platform).map(|d| d.id) == Some(id);
+        let linked = cfg!(target_os = "macos") && primary && dest.platform == Platform::Twitch;
+        let linked_youtube = cfg!(target_os = "macos") && primary && dest.platform == Platform::YouTube;
+        let extra = !custom && !primary;
+        let named = custom || extra;
+        let twitch_options = cfg!(target_os = "macos") && dest.platform == Platform::Twitch && !extra;
+        let key_from_account = linked && m.config.twitch.is_some();
+        let is_tiktok = dest.platform == Platform::TikTok;
+        let tiktok_empty = is_tiktok && dest.server.trim().is_empty() && dest.key.trim().is_empty();
+        let validation_error = dest.validation_error();
+        let sending_video = m.dest_stats(id).and_then(|s| s.state.as_ref()) == Some(&crate::engine::DestState::Live);
+        let vertical_on = m.config.vertical.enabled;
+        let twitch = m.twitch.clone();
+        let youtube = m.youtube.clone();
+        let account = if linked {
+            twitch.read(cx).user.as_ref().map(|u| u.display_name.clone())
+        } else if linked_youtube {
+            youtube.read(cx).channel.as_ref().map(|c| c.title.clone())
+        } else {
+            None
+        };
+        let title = if named { dest.name.clone() } else { dest.platform.label().to_string() };
+        let (status, status_color) = dest_status(dest, sending_video, cx);
+        let radius = theme.radius_lg - px(1.);
+        let header = h_flex()
+            .id(("settings-dest", ix))
+            .debug_selector(move || format!("settings-dest-{ix}"))
+            .h(px(56.))
+            .px_4()
+            .gap_3()
+            .cursor_pointer()
+            .hover(|s| s.bg(palette::row_hover()))
+            .when(first, |el| el.rounded_tl(radius).rounded_tr(radius))
+            .when(last && !expanded, |el| el.rounded_bl(radius).rounded_br(radius))
+            .on_click(toggle)
+            .child(super::platform_logo_sized(dest.platform, 20., muted))
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().min_w_0().text_sm().font_medium().truncate().child(title))
+                            .child(canvas_chip(dest.canvas, cx)),
+                    )
+                    .when_some(account, |el, name| {
+                        el.child(div().text_xs().text_color(muted).truncate().child(trf!("Conectado como {name}", "Connected as {name}")))
                     }),
             )
+            .child(div().flex_1())
+            .when(twitch_options && dest.bandwidth_test, |el| el.child(tag(tr("Modo prueba", "Test mode"), palette::warn())))
+            .when(twitch_options && dest.enhanced, |el| el.child(tag("Enhanced", palette::accent())))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_1p5()
+                    .child(div().size(px(6.)).rounded_full().bg(status_color))
+                    .child(div().text_xs().text_color(status_color).child(status)),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("settings-dest-on-{ix}"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(Switch::new(("settings-dest-on", ix)).small().checked(dest.enabled).on_change(switch_changed)),
+            )
+            .child(lucide(if expanded { "chevron-down" } else { "chevron-right" }).size(px(16.)).text_color(muted));
+        let details = expanded.then(|| {
+            let live_page_btn = dest.platform.live_page().map(|url| {
+                let label = match dest.platform {
+                    Platform::TikTok => tr("Abrir TikTok LIVE Center", "Open TikTok LIVE Center"),
+                    Platform::Facebook => tr("Abrir Facebook Live Producer", "Open Facebook Live Producer"),
+                    _ => tr("Abrir panel de emisión", "Open streaming dashboard"),
+                };
+                h_flex().child(
+                    Button::new(("open-live-page", ix))
+                        .outline()
+                        .xsmall()
+                        .icon(IconName::ExternalLink)
+                        .label(label)
+                        .on_click(move |_, _, cx| cx.open_url(url)),
+                )
+            });
+            v_flex()
+                .gap_3()
+                .pl(px(48.))
+                .pr_4()
+                .pt_1()
+                .pb_4()
+                .when(linked, |el| el.child(super::twitch::settings_block(&twitch, &main, cx)))
+                .when(linked_youtube && youtube.read(cx).asks_client(), |el| {
+                    let [client_id, secret] = &self.youtube_client;
+                    el.child(labeled(
+                        tr("Cliente OAuth de YouTube", "YouTube OAuth client"),
+                        v_flex()
+                            .gap_2()
+                            .child(div().debug_selector(|| "youtube-client-id".into()).child(Input::new(client_id).small()))
+                            .child(Input::new(secret).small().mask_toggle()),
+                        cx,
+                    ))
+                })
+                .when(linked_youtube, |el| el.child(super::youtube::settings_block(&youtube, &main, cx)))
+                .when_some(live_page_btn, |el, btn| el.child(btn))
+                .when(named, |el| el.child(labeled(tr("Nombre", "Name"), Input::new(&inputs.name).small(), cx)))
+                .child(labeled(tr("Servidor", "Server"), Input::new(&inputs.server).small(), cx))
+                .when(!key_from_account, |el| {
+                    el.child(labeled(tr("Clave de emisión", "Stream key"), Input::new(&inputs.key).small().mask_toggle(), cx))
+                        .when_some(validation_error, |el, err| {
+                            el.child(div().text_xs().text_color(palette::warn()).child(err))
+                        })
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(lucide("info").size(px(12.)).flex_none().text_color(muted))
+                                .child(div().flex_1().child(dest.platform.hint())),
+                        )
+                        .when(tiktok_empty, |el| {
+                            el.child(div().text_xs().text_color(muted).child(tr(
+                                "¿No ves la URL y la clave? Abre TikTok LIVE Center y comprueba si tu cuenta muestra la opción de emisión con software externo (RTMP). JhonLive no puede saber si tu cuenta es elegible solo porque estos campos estén vacíos.",
+                                "Don't see a server URL and stream key? Open TikTok LIVE Center and check whether your account shows external software (RTMP) streaming. JhonLive cannot tell if your account is eligible just because these fields are empty.",
+                            )))
+                        })
+                })
+                .when(vertical_on, |el| {
+                    let current = dest.canvas;
+                    let weak = main.downgrade();
+                    el.child(labeled(
+                        tr("Lienzo", "Canvas"),
+                        h_flex().child(
+                            Button::new(("settings-dest-canvas", ix))
+                                .outline()
+                                .small()
+                                .label(current.label())
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for canvas in Canvas::ALL {
+                                        let weak = weak.clone();
+                                        menu = menu.item(PopupMenuItem::new(canvas.label()).checked(canvas == current).on_click(
+                                            move |_, _, cx| {
+                                                weak.update(cx, |m, cx| {
+                                                    if let Some(d) = m.config.destinations.iter_mut().find(|d| d.id == id) {
+                                                        d.canvas = canvas;
+                                                        m.settings_changed(cx);
+                                                    }
+                                                })
+                                                .ok();
+                                            },
+                                        ));
+                                    }
+                                    menu
+                                }),
+                        ),
+                        cx,
+                    ))
+                })
+                .when(dest.needs_vertical() && !vertical_on, |el| {
+                    el.child(div().text_xs().text_color(muted).child(tr(
+                        "Emite el lienzo vertical: al activar este destino se activa también el lienzo.",
+                        "Streams the vertical canvas: turning on this destination turns on the canvas too.",
+                    )))
+                })
+                .when(twitch_options, |el| {
+                    el.child(div().pt_3().border_t_1().border_color(theme.border).child(twitch_block(ix, dest, &main, m, cx)))
+                })
+                .when(named, |el| {
+                    el.child(
+                        h_flex().justify_end().child(
+                            Button::new(("settings-dest-del", ix))
+                                .ghost()
+                                .small()
+                                .icon(IconName::Delete)
+                                .label(tr("Eliminar destino", "Remove destination"))
+                                .on_click(remove),
+                        ),
+                    )
+                })
+        });
+        Some(v_flex().debug_selector(move || format!("settings-dest-block-{ix}")).child(header).children(details).into_any_element())
     }
 
     fn output_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -1078,8 +1339,8 @@ impl SettingsView {
             .child(field(
                 tr("Audio del sistema", "System audio"),
                 Some(tr(
-                    "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Midulive se excluye.",
-                    "Captures what plays on the Mac (needs the screen recording permission). Midulive's own audio is left out.",
+                    "Captura lo que suena en el sistema. El audio de JhonLive se excluye.",
+                    "Captures system audio. JhonLive's own audio is left out.",
                 )),
                 Switch::new("system-enabled").checked(audio.system_enabled).on_change(on(main, |m, on: &bool, _, cx| {
                     m.config.audio.system_enabled = *on;
@@ -1269,8 +1530,8 @@ impl SettingsView {
             .when(missing_permission, |el| {
                 el.child(notice(
                     tr(
-                        "Falta el permiso de Accesibilidad: actívalo para Midulive en Ajustes del Sistema → Privacidad y seguridad → Accesibilidad.",
-                        "Accessibility permission missing: turn it on for Midulive in System Settings → Privacy & Security → Accessibility.",
+                        "Falta el permiso de Accesibilidad: actívalo para JhonLive en Ajustes del Sistema → Privacidad y seguridad → Accesibilidad.",
+                        "Accessibility permission missing: turn it on for JhonLive in System Settings → Privacy & Security → Accessibility.",
                     ),
                     cx,
                 ))
@@ -1311,6 +1572,133 @@ impl SettingsView {
                     )
                 }
             }))
+    }
+    fn appearance_tab(&self, cx: &Context<Self>) -> Div {
+        let main = &self.main;
+        let theme = cx.theme();
+        let appearance = main.read(cx).config.ui.appearance;
+
+        let theme_cards = ThemePreset::ALL.into_iter().enumerate().map(|(ix, preset)| {
+            let selected = appearance.theme == preset;
+            let (bg, surface, accent) = preset.swatches();
+            v_flex()
+                .id(("theme-preset", ix))
+                .w(px(136.))
+                .p_2p5()
+                .gap_2()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(if selected { palette::accent() } else { theme.border })
+                .bg(if selected { palette::row_selected() } else { palette::panel() })
+                .cursor_pointer()
+                .when(!selected, |el| el.hover(|s| s.bg(palette::row_hover())))
+                .on_click(on(main, move |m, _: &ClickEvent, _, cx| {
+                    let mut next = m.config.ui.appearance;
+                    next.theme = preset;
+                    m.set_appearance(next, cx);
+                }))
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(div().size(px(16.)).rounded(px(4.)).bg(rgb(bg)).border_1().border_color(theme.border))
+                        .child(div().size(px(16.)).rounded(px(4.)).bg(rgb(surface)).border_1().border_color(theme.border))
+                        .child(div().size(px(16.)).rounded_full().bg(rgb(accent))),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                        .child(preset.label()),
+                )
+        });
+
+        let fonts = UiFont::ALL.iter().map(|f| (f.label().to_string(), *f)).collect();
+        let densities = UiDensity::ALL.iter().map(|d| (d.label().to_string(), *d)).collect();
+        let stages = StageBackground::ALL.iter().map(|s| (s.label().to_string(), *s)).collect();
+
+        v_flex()
+            .gap_6()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(group_title(tr("Paleta de colores", "Color palette"), cx))
+                    .child(
+                        v_flex()
+                            .p_4()
+                            .gap_3()
+                            .rounded(theme.radius_lg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(palette::panel())
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
+                                "Personaliza el estilo visual del estudio. Los cambios se aplican al instante sin afectar al directo.",
+                                "Customize your studio look. Changes apply instantly with zero impact on your stream.",
+                            )))
+                            .child(h_flex().gap_2().flex_wrap().children(theme_cards)),
+                    ),
+            )
+            .child(group(
+                tr("Interfaz y escenario", "Interface and stage"),
+                [
+                    row(
+                        tr("Tipografía de la interfaz", "Interface font"),
+                        None,
+                        choice("ui-font", main, fonts, appearance.font, false, |m, font, cx| {
+                            let mut next = m.config.ui.appearance;
+                            next.font = font;
+                            m.set_appearance(next, cx);
+                        }),
+                        cx,
+                    ),
+                    row(
+                        tr("Escala y densidad", "Scale and density"),
+                        None,
+                        choice("ui-density", main, densities, appearance.density, false, |m, density, cx| {
+                            let mut next = m.config.ui.appearance;
+                            next.density = density;
+                            m.set_appearance(next, cx);
+                        }),
+                        cx,
+                    ),
+                    row(
+                        tr("Fondo del escenario", "Stage background"),
+                        Some(tr(
+                            "Acelerado por GPU, sin impacto en el rendimiento del directo.",
+                            "GPU-accelerated, zero impact on stream performance.",
+                        )),
+                        choice("ui-stage", main, stages, appearance.stage, false, |m, stage, cx| {
+                            let mut next = m.config.ui.appearance;
+                            next.stage = stage;
+                            m.set_appearance(next, cx);
+                        }),
+                        cx,
+                    ),
+                ],
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .child(footnote(
+                        tr(
+                            "Tip: en cada escena también puedes añadir una fuente «Fondo» con presets premium para tu directo.",
+                            "Tip: inside any scene you can also add a “Background” source with premium presets for your stream.",
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        Button::new("appearance-reset")
+                            .outline()
+                            .small()
+                            .disabled(appearance == UiAppearance::default())
+                            .label(tr("Restaurar", "Reset"))
+                            .on_click(on(main, |m, _: &ClickEvent, _, cx| m.set_appearance(UiAppearance::default(), cx))),
+                    ),
+            )
     }
 }
 
@@ -1360,15 +1748,41 @@ impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
-        let body = match self.tab {
+        let tab = self.tab;
+        let body = match tab {
             0 => self.stream_tab(cx),
             1 => self.output_tab(cx),
             2 => self.video_tab(cx),
             3 => self.audio_tab(cx),
             4 => self.record_tab(cx),
-            _ => self.mouse_tab(cx),
+            5 => self.mouse_tab(cx),
+            _ => self.appearance_tab(cx),
         };
-        // Las pestañas las pinta el diálogo (ver `open_tab`): aquí sólo el cuerpo.
-        div().size_full().child(v_flex().size_full().pr_2().overflow_y_scrollbar().child(body))
+        let theme = cx.theme();
+        // La barra lateral la pinta `SettingsNav` (ver `open_with`): aquí la cabecera y el cuerpo.
+        v_flex()
+            .size_full()
+            .child(
+                v_flex()
+                    .flex_none()
+                    .gap_1()
+                    .pl_8()
+                    .pr_12()
+                    .pt_6()
+                    .pb_4()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(div().text_xl().font_semibold().child(tabs()[tab]))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(section_lead(tab))),
+            )
+            .child(
+                div().flex_1().min_h_0().child(
+                    v_flex()
+                        .size_full()
+                        .child(body.px_8().pt_6().pb_8())
+                        .overflow_y_scrollbar()
+                        .id(("settings-body", tab)),
+                ),
+            )
     }
 }

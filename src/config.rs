@@ -32,17 +32,19 @@ pub enum Platform {
     Instagram,
     TikTok,
     X,
+    Facebook,
     Custom,
 }
 
 impl Platform {
-    pub const ALL: [Platform; 7] = [
+    pub const ALL: [Platform; 8] = [
         Platform::YouTube,
         Platform::Twitch,
         Platform::Kick,
         Platform::Instagram,
         Platform::TikTok,
         Platform::X,
+        Platform::Facebook,
         Platform::Custom,
     ];
 
@@ -54,6 +56,7 @@ impl Platform {
             Platform::Instagram => "Instagram",
             Platform::TikTok => "TikTok",
             Platform::X => "X",
+            Platform::Facebook => "Facebook",
             Platform::Custom => tr("RTMP personalizado", "Custom RTMP"),
         }
     }
@@ -67,6 +70,8 @@ impl Platform {
             Platform::Instagram => "rtmps://live-upload.instagram.com:443/rtmp",
             Platform::TikTok => "",
             Platform::X => "rtmps://va.pscp.tv:443/x",
+            // Sólo acepta RTMPS: por RTMP sin cifrar rechaza la conexión.
+            Platform::Facebook => "rtmps://live-api-s.facebook.com:443/rtmp",
             Platform::Custom => "",
         }
     }
@@ -94,6 +99,10 @@ impl Platform {
                 "Media Studio → Producer → Sources → RTMP (requiere Premium)",
                 "Media Studio → Producer → Sources → RTMP (requires Premium)",
             ),
+            Platform::Facebook => tr(
+                "Live Producer → Software de streaming → Clave de transmisión",
+                "Live Producer → Streaming software → Stream key",
+            ),
             Platform::Custom => tr("Cualquier servidor RTMP o RTMPS", "Any RTMP or RTMPS server"),
         }
     }
@@ -110,6 +119,7 @@ impl Platform {
             Platform::Instagram => Some("https://www.instagram.com/"),
             Platform::TikTok => Some("https://livecenter.tiktok.com/producer"),
             Platform::X => Some("https://x.com/i/live-studio"),
+            Platform::Facebook => Some("https://www.facebook.com/live/producer"),
             Platform::Custom => None,
         }
     }
@@ -123,6 +133,8 @@ impl Platform {
             Platform::Instagram => 6_000,
             Platform::TikTok => 6_000,
             Platform::X => 12_000,
+            // Lo que recomienda Facebook para 1080p a 60 fps.
+            Platform::Facebook => 9_000,
             Platform::Custom => u32::MAX,
         }
     }
@@ -863,6 +875,72 @@ impl Countdown {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackgroundMode {
+    Solid,
+    Linear,
+    #[default]
+    Radial,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackgroundStyle {
+    pub mode: BackgroundMode,
+    pub edge_rgb: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub middle_rgb: Option<u32>,
+    pub angle: u16,
+    pub center_x: u8,
+    pub center_y: u8,
+    pub radius: u8,
+}
+
+impl Default for BackgroundStyle {
+    fn default() -> Self {
+        Self {
+            mode: BackgroundMode::Radial, edge_rgb: 0x171518, middle_rgb: None, angle: 45, center_x: 22, center_y: 22, radius: 85,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextAlignment {
+    #[default]
+    Natural,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextAppearance {
+    pub font: CountdownFont,
+    pub weight: CountdownWeight,
+    pub alignment: TextAlignment,
+    /// Espaciado adicional en centésimas de em.
+    pub tracking: i8,
+    pub shadow: bool,
+}
+
+impl Default for TextAppearance {
+    fn default() -> Self {
+        Self {
+            font: CountdownFont::System,
+            weight: CountdownWeight::Regular,
+            alignment: TextAlignment::Natural,
+            tracking: 0,
+            shadow: true,
+        }
+    }
+}
+
+impl TextAppearance {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SourceKind {
     Display {
@@ -1319,7 +1397,7 @@ impl SourceKind {
         )
     }
 
-    /// Fuentes con imagen propia: admiten máscara, borde y sombra.
+    /// Fuentes que admiten máscara y borde en el compositor de la plataforma.
     pub fn supports_effects(&self) -> bool {
         matches!(
             self,
@@ -1329,7 +1407,7 @@ impl SourceKind {
                 | SourceKind::Image { .. }
                 | SourceKind::Video { .. }
                 | SourceKind::Browser(_)
-        )
+        ) || (cfg!(target_os = "linux") && matches!(self, SourceKind::Color { .. }))
     }
 
     /// Quitar el fondo sólo tiene sentido con una persona delante de la cámara.
@@ -1376,6 +1454,10 @@ pub struct Source {
     pub vertical: Option<Layout>,
     #[serde(default, skip_serializing_if = "Effects::is_default")]
     pub effects: Effects,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<BackgroundStyle>,
+    #[serde(default, skip_serializing_if = "TextAppearance::is_default")]
+    pub text_appearance: TextAppearance,
 }
 
 fn one() -> f32 {
@@ -1642,6 +1724,8 @@ impl Source {
             crop: Crop::default(),
             vertical: None,
             effects: Effects::default(),
+            background: None,
+            text_appearance: TextAppearance::default(),
         }
     }
 }
@@ -1770,6 +1854,177 @@ pub struct TwitchAccount {
     pub refresh_token: String,
 }
 
+/// Paleta de colores de la interfaz.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    /// Grafito profundo con acento dorado champán.
+    #[default]
+    ObsidianGold,
+    /// Azul noche técnico con acento cobalto.
+    MidnightCobalt,
+    /// Carbón neutro con acento esmeralda de estudio.
+    StudioEmerald,
+    /// Grafito oscuro con acento carmesí broadcast.
+    CrimsonBroadcast,
+    /// Pizarra monocromática minimalista con acento platino.
+    MinimalSlate,
+}
+
+impl ThemePreset {
+    pub const ALL: [ThemePreset; 5] = [
+        ThemePreset::ObsidianGold,
+        ThemePreset::MidnightCobalt,
+        ThemePreset::StudioEmerald,
+        ThemePreset::CrimsonBroadcast,
+        ThemePreset::MinimalSlate,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePreset::ObsidianGold => tr("Dorado Obsidiana", "Obsidian Gold"),
+            ThemePreset::MidnightCobalt => tr("Cobalto Nocturno", "Midnight Cobalt"),
+            ThemePreset::StudioEmerald => tr("Esmeralda Estudio", "Studio Emerald"),
+            ThemePreset::CrimsonBroadcast => tr("Carmesí Broadcast", "Crimson Broadcast"),
+            ThemePreset::MinimalSlate => tr("Pizarra Minimal", "Minimal Slate"),
+        }
+    }
+
+    /// Muestras de color (fondo, superficie, acento) para la tarjeta de vista previa.
+    pub fn swatches(self) -> (u32, u32, u32) {
+        match self {
+            ThemePreset::ObsidianGold => (0x0B0B0E, 0x16161B, 0xD4AF37),
+            ThemePreset::MidnightCobalt => (0x080A10, 0x121622, 0x5B8CFF),
+            ThemePreset::StudioEmerald => (0x080C0B, 0x121A17, 0x34D399),
+            ThemePreset::CrimsonBroadcast => (0x0C090B, 0x191217, 0xF43F5E),
+            ThemePreset::MinimalSlate => (0x0B0C0F, 0x16181D, 0xE2E8F0),
+        }
+    }
+}
+
+/// Familia tipográfica de la interfaz.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiFont {
+    /// Detecta la fuente más limpia instalada en el sistema.
+    #[default]
+    System,
+    /// Geométrica moderna (Inter / Noto Sans).
+    ModernSans,
+    /// Humanista legible (Cantarell / Ubuntu / DejaVu Sans).
+    CleanHumanist,
+    /// Técnica monoespaciada (JetBrains Mono / Noto Sans Mono).
+    BroadcastMono,
+}
+
+impl UiFont {
+    pub const ALL: [UiFont; 4] = [
+        UiFont::System,
+        UiFont::ModernSans,
+        UiFont::CleanHumanist,
+        UiFont::BroadcastMono,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UiFont::System => tr("Sistema (automática)", "System (automatic)"),
+            UiFont::ModernSans => tr("Moderna (Inter / Noto Sans)", "Modern (Inter / Noto Sans)"),
+            UiFont::CleanHumanist => tr("Limpia (Cantarell / Ubuntu)", "Clean (Cantarell / Ubuntu)"),
+            UiFont::BroadcastMono => tr("Técnica (Monospace)", "Technical (Monospace)"),
+        }
+    }
+
+    pub fn candidates(self) -> &'static [&'static str] {
+        match self {
+            UiFont::System => &["Inter", "Noto Sans", "Cantarell", "Ubuntu", "DejaVu Sans", "Liberation Sans"],
+            UiFont::ModernSans => &["Inter", "IBM Plex Sans", "Noto Sans", "Roboto", "Liberation Sans"],
+            UiFont::CleanHumanist => &["Cantarell", "Ubuntu", "Source Sans 3", "DejaVu Sans", "Noto Sans"],
+            UiFont::BroadcastMono => &["JetBrains Mono", "Fira Code", "Noto Sans Mono", "DejaVu Sans Mono", "monospace"],
+        }
+    }
+}
+
+/// Escala y densidad visual de la interfaz.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDensity {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+impl UiDensity {
+    pub const ALL: [UiDensity; 3] = [UiDensity::Compact, UiDensity::Standard, UiDensity::Comfortable];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UiDensity::Compact => tr("Compacta (12 px)", "Compact (12 px)"),
+            UiDensity::Standard => tr("Estándar (13 px)", "Standard (13 px)"),
+            UiDensity::Comfortable => tr("Amplia (14 px)", "Comfortable (14 px)"),
+        }
+    }
+
+    pub fn font_size(self) -> f32 {
+        match self {
+            UiDensity::Compact => 12.,
+            UiDensity::Standard => 13.,
+            UiDensity::Comfortable => 14.,
+        }
+    }
+
+    pub fn radius(self) -> f32 {
+        match self {
+            UiDensity::Compact => 6.,
+            UiDensity::Standard => 8.,
+            UiDensity::Comfortable => 10.,
+        }
+    }
+}
+
+/// Estilo de fondo del área de lienzos (acelerado en GPU, sin coste en CPU).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageBackground {
+    /// Degradado ambiental sutil acorde a la paleta elegida.
+    #[default]
+    StudioGlow,
+    /// Luz cenital suave sobre fondo oscuro.
+    Horizon,
+    /// Degradado de estudio con cuadrícula fina de precisión para alinear fuentes.
+    StudioGrid,
+    /// Fondo oscuro sólido completamente plano.
+    MinimalFlat,
+}
+
+impl StageBackground {
+    pub const ALL: [StageBackground; 4] = [
+        StageBackground::StudioGlow,
+        StageBackground::Horizon,
+        StageBackground::StudioGrid,
+        StageBackground::MinimalFlat,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StageBackground::StudioGlow => tr("Estudio ambiental", "Studio glow"),
+            StageBackground::Horizon => tr("Horizonte cenital", "Overhead horizon"),
+            StageBackground::StudioGrid => tr("Cuadrícula de precisión", "Precision grid"),
+            StageBackground::MinimalFlat => tr("Minimalista plano", "Minimal flat"),
+        }
+    }
+}
+
+/// Apariencia configurable de la interfaz para directos.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiAppearance {
+    pub theme: ThemePreset,
+    pub font: UiFont,
+    pub density: UiDensity,
+    pub stage: StageBackground,
+}
+
 /// Preferencias de la ventana que se recuerdan entre sesiones.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1789,6 +2044,8 @@ pub struct UiSettings {
     pub hidden_canvases: Vec<Canvas>,
     /// Idioma de la interfaz.
     pub language: crate::i18n::Language,
+    /// Apariencia de la interfaz (paleta, tipografía, densidad y fondo del escenario).
+    pub appearance: UiAppearance,
 }
 
 impl Default for Config {
@@ -1849,12 +2106,12 @@ impl Config {
         if let Some(dir) = TEST_DIR.read().unwrap_or_else(|e| e.into_inner()).clone() {
             return dir.join("config.json");
         }
-        // MIDULIVE_CONFIG_DIR permite perfiles alternativos (y pruebas sin tocar el real).
-        if let Some(dir) = std::env::var_os("MIDULIVE_CONFIG_DIR") {
+        // JHONLIVE_CONFIG_DIR permite perfiles alternativos (y pruebas sin tocar el real).
+        if let Some(dir) = std::env::var_os("JHONLIVE_CONFIG_DIR") {
             return PathBuf::from(dir).join("config.json");
         }
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("Midulive").join("config.json")
+        base.join("JhonLive").join("config.json")
     }
 
     pub fn load() -> Self {
@@ -1932,6 +2189,17 @@ impl Config {
             .unwrap_or(0);
         new_id();
         NEXT_ID.fetch_max(initial_max.saturating_add(1), Ordering::Relaxed);
+
+        // Cada plataforma tiene su destino principal, que no se puede borrar. Un
+        // perfil guardado antes de que existiera una plataforma la recibe
+        // desactivada, detrás de las demás y antes de los personalizados.
+        for platform in Platform::ALL {
+            if platform == Platform::Custom || self.destinations.iter().any(|d| d.platform == platform) {
+                continue;
+            }
+            let at = self.destinations.iter().rposition(|d| d.platform != Platform::Custom).map_or(0, |ix| ix + 1);
+            self.destinations.insert(at, Destination::new(platform));
+        }
 
         let mut seen_ids = std::collections::HashSet::new();
         for dest in &mut self.destinations {
@@ -2170,6 +2438,16 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn color_layers_can_opt_in_to_shape_and_border_without_changing_defaults() {
+        let kind = SourceKind::Color { rgb: 0x171518 };
+        assert!(kind.supports_effects(), "Color y Fondo deben exponer Forma y Borde en Linux");
+        let source = Source::new("Color anterior", kind, (1920, 1080));
+        assert!(source.effects.is_default());
+        assert!(serde_json::to_value(&source).unwrap().get("effects").is_none());
+    }
 
     #[test]
     fn youtube_live_page_is_the_connected_channel() {
@@ -2669,5 +2947,45 @@ mod countdown_tests {
         assert_eq!(reloaded_tt.key, secret);
         assert!(reloaded_tt.enabled);
         assert!(reloaded_tt.is_configured());
+    }
+
+    #[core::prelude::v1::test]
+    fn ui_appearance_roundtrip_and_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        use_test_dir(dir.path().to_path_buf());
+        let mut cfg = Config::default();
+        assert_eq!(cfg.ui.appearance, UiAppearance::default());
+
+        cfg.ui.appearance = UiAppearance {
+            theme: ThemePreset::MidnightCobalt,
+            font: UiFont::ModernSans,
+            density: UiDensity::Comfortable,
+            stage: StageBackground::StudioGrid,
+        };
+        cfg.save().unwrap();
+
+        let reloaded = Config::load();
+        assert_eq!(reloaded.ui.appearance, cfg.ui.appearance);
+
+        // Un config.json antiguo sin el campo `appearance` mantiene los valores por defecto.
+        let legacy: UiSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.appearance, UiAppearance::default());
+    }
+
+    #[core::prelude::v1::test]
+    fn saved_profiles_get_new_platforms_before_custom_destinations() {
+        let mut config = Config::default();
+        config.destinations.retain(|d| d.platform != Platform::Facebook);
+        let custom = Destination::new(Platform::Custom);
+        config.destinations.push(custom.clone());
+        config.normalize();
+        let facebook = config.destinations.iter().position(|d| d.platform == Platform::Facebook).unwrap();
+        assert!(!config.destinations[facebook].enabled);
+        assert_eq!(config.destinations[facebook].server, "rtmps://live-api-s.facebook.com:443/rtmp");
+        assert_eq!(config.destinations[facebook + 1].id, custom.id, "antes de los personalizados");
+        let before = config.destinations.len();
+        config.normalize();
+        assert_eq!(config.destinations.len(), before, "no se duplica");
+        assert_eq!(Config::default().destinations.len(), Platform::ALL.len() - 1, "sin personalizado de serie");
     }
 }

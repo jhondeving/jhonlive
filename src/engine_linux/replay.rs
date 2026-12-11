@@ -111,7 +111,7 @@ impl ReplayBuffer {
 
         let path_str = destination.to_str().context("ruta MP4 no es UTF-8")?;
         let pipeline = gst::parse::launch(
-            "appsrc name=src format=time ! h264parse ! mp4mux ! filesink name=sink",
+            "appsrc name=src format=time ! h264parse config-interval=-1 ! mp4mux start-time-selection=first faststart=true ! filesink name=sink",
         )?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow!("GStreamer no devolvió un pipeline"))?;

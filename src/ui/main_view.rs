@@ -20,8 +20,8 @@ use super::{
 };
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9};
 use crate::config::{
-    Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, MouseAction, MouseBinding, Platform,
-    Rect, Scene, Source,
+    BackgroundMode, BackgroundStyle, Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination,
+    Effects, Mask, MouseAction, MouseBinding, Platform, Rect, Scene, Source, StageBackground, UiAppearance,
     FRAME_RATES, SourceKind, TRANSITION_DURATIONS, TransitionKind, now_ms,
 };
 use crate::engine::compositor;
@@ -52,10 +52,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// `MIDULIVE_DEBUG_UI`: traza ticks y repintados del preview. Se lee una vez
+/// `JHONLIVE_DEBUG_UI`: traza ticks y repintados del preview. Se lee una vez
 /// (consultar el entorno en cada frame toma un cerrojo global y reserva memoria).
 fn debug_ui() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("MIDULIVE_DEBUG_UI").is_some());
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("JHONLIVE_DEBUG_UI").is_some());
     *ON
 }
 
@@ -492,8 +492,8 @@ impl MainView {
         let streaming = self.engine.is_streaming();
         if on {
             if !dest.is_configured() {
-                // Sin clave no se puede activar: se abre directamente la configuración.
-                settings::open(self, window, cx);
+                // Sin clave no se puede activar: se abre su configuración, desplegada.
+                settings::open_destination(self, id, window, cx);
                 return;
             }
             if dest.needs_vertical() && !self.config.vertical.enabled {
@@ -631,9 +631,13 @@ impl MainView {
     /// Tras modificar la escena activa: actualiza el motor, lo apunta en el
     /// historial de deshacer y marca para guardar.
     pub fn scene_changed(&mut self, cx: &mut Context<Self>) {
+        self.scene_changed_with_merge(true, cx);
+    }
+
+    pub(super) fn scene_changed_with_merge(&mut self, merge: bool, cx: &mut Context<Self>) {
         self.note_scene_switch();
         self.countdowns_on_shown();
-        self.history.record(&self.config.scenes, self.config.active_scene, true);
+        self.history.record(&self.config.scenes, self.config.active_scene, merge);
         self.engine.set_scenes(&self.config.scenes);
         self.engine.set_scene(self.config.active_scene());
         self.dirty = true;
@@ -937,6 +941,17 @@ impl MainView {
         cx.refresh_windows();
     }
 
+    /// Cambia la apariencia de la interfaz (paleta, fuente, densidad y fondo del escenario).
+    pub fn set_appearance(&mut self, appearance: UiAppearance, cx: &mut Context<Self>) {
+        if self.config.ui.appearance == appearance {
+            return;
+        }
+        self.config.ui.appearance = appearance;
+        super::apply_appearance(appearance, cx);
+        self.settings_changed(cx);
+        cx.refresh_windows();
+    }
+
     pub fn set_mouse_action(&mut self, button: i64, action: MouseAction, cx: &mut Context<Self>) {
         if let Some(binding) = self.config.mouse_buttons.iter_mut().find(|b| b.button == button) {
             binding.action = action;
@@ -1077,6 +1092,48 @@ impl MainView {
         id
     }
 
+    pub fn add_background(&mut self, as_panel: bool, cx: &mut Context<Self>) -> u64 {
+        let (name, rgb, mode) = if as_panel {
+            ("Panel", 0x201D20, BackgroundMode::Solid)
+        } else {
+            (tr("Fondo", "Background"), 0x81522E, BackgroundMode::Radial)
+        };
+        let mut source = self.config.new_source(name, SourceKind::Color { rgb });
+        source.background = Some(BackgroundStyle { mode, ..BackgroundStyle::default() });
+        if as_panel {
+            source.effects = Effects {
+                mask: Mask::Rounded,
+                radius: 24.,
+                border_width: 2.,
+                border_rgb: 0x92745D,
+                ..Effects::default()
+            };
+        }
+        // Prepara ambos lienzos, aunque el vertical todavía esté desactivado.
+        for canvas in Canvas::ALL {
+            let (width, height) = self.config.canvas_size(canvas);
+            let (width, height) = (width as f32, height as f32);
+            let mut layout = source.layout(canvas);
+            (layout.x, layout.y, layout.w, layout.h) = if as_panel {
+                let width_ratio = if canvas == Canvas::Vertical { 0.8 } else { 0.44 };
+                ((width * 0.06).round(), (height * 0.72).round(), (width * width_ratio).round(), (height * 0.16).round())
+            } else {
+                (0., 0., width, height)
+            };
+            source.set_layout(canvas, layout);
+        }
+        let id = source.id;
+        let sources = &mut self.config.active_scene_mut().sources;
+        if as_panel {
+            sources.push(source);
+        } else {
+            sources.insert(0, source);
+        }
+        self.selected = Some(id);
+        self.scene_changed(cx);
+        id
+    }
+
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.selected.take() {
             self.config.active_scene_mut().sources.retain(|s| s.id != id);
@@ -1124,6 +1181,10 @@ impl MainView {
         let (cw, ch) = (self.canvas().0 as f32, self.canvas().1 as f32);
         let native = self.engine.native_size(id);
         let fitted = self.edit_source(id, |source| {
+            if source.background.is_some() {
+                source.set_rect((0., 0., cw, ch));
+                return;
+            }
             // Con recorte se ajusta la parte visible, no la imagen completa.
             let (nw, nh) = native.map(|n| source.crop.visible(n)).unwrap_or((source.w.max(1.), source.h.max(1.)));
             let scale = (cw / nw).min(ch / nh);
@@ -1677,7 +1738,7 @@ impl Shell {
         self.close_state = CloseState::Confirming;
         let answer = window.prompt(
             PromptLevel::Warning,
-            tr("¿Quieres salir de Midulive?", "Quit Midulive?"),
+            tr("¿Quieres salir de JhonLive?", "Quit JhonLive?"),
             Some(detail),
             &[
                 PromptButton::cancel(tr("Cancelar", "Cancel")),
@@ -1803,15 +1864,18 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.close_state == CloseState::Stopping {
             return v_flex().size_full().bg(cx.theme().background).items_center().justify_center()
-                .child(tr("Cerrando Midulive…", "Closing Midulive…")).into_any_element();
+                .child(tr("Cerrando JhonLive…", "Closing JhonLive…")).into_any_element();
         }
         let main = &self.main;
         let top_style = StyleRefinement::default().w_full().h(px(TOP_HEIGHT)).flex_none();
         let dock_height = clamp_dock_height(main.read(cx).config.ui.dock_height, window.viewport_size().height.into());
+        let theme = cx.theme();
         v_flex()
             .size_full()
-            .bg(cx.theme().background)
-            .key_context("Midulive")
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .font_family(theme.font_family.clone())
+            .key_context("JhonLive")
             .track_focus(&self.focus)
             // Arrastre del borde superior del panel inferior: cambia su altura.
             .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<DockResize>, _, cx| {
@@ -2043,7 +2107,17 @@ impl Render for TopBar {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().font_bold().text_sm().child("Midulive"))
+                    .items_center()
+                    .child(own_clicks(
+                        h_flex()
+                            .id("app-brand")
+                            .gap_1p5()
+                            .items_center()
+                            .cursor_pointer()
+                            .child(img("jhonlive/icon.png").size(px(18.)).rounded(px(4.)))
+                            .child(div().font_bold().text_sm().child("JhonLive"))
+                            .on_click(|_, window, cx| super::about::open(window, cx)),
+                    ))
                     .child(div().text_color(theme.muted_foreground).text_xs().child("/"))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(m.config.active_scene().name.clone())),
             )
@@ -2151,6 +2225,14 @@ impl Render for TopBar {
                                     .disabled(!m.can_redo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.redo(cx))),
                             ),
+                    ))
+                    .child(own_clicks(
+                        Button::new("open-appearance")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Palette)
+                            .tooltip(tr("Apariencia y diseño", "Appearance & design"))
+                            .on_click(on(&main, |m, _: &ClickEvent, window, cx| settings::open_tab(m, 6, window, cx))),
                     ))
                     .child(own_clicks(
                         Button::new("open-settings")
@@ -2470,12 +2552,28 @@ impl Render for PreviewView {
         let engine = self.engine.clone();
         let bounds_cell = self.bounds.clone();
         let accent = palette::accent();
+        let stage_style = m.config.ui.appearance.stage;
+        let stage_bg = palette::stage();
+        let stage_glow = palette::stage_glow();
+        let border_color = cx.theme().border;
         div()
             .id("stage")
             .flex_1()
             .min_h(px(PREVIEW_MIN_HEIGHT))
             .w_full()
-            .bg(palette::stage())
+            .map(|el| match stage_style {
+                StageBackground::MinimalFlat => el.bg(stage_bg),
+                StageBackground::StudioGlow | StageBackground::StudioGrid => el.bg(linear_gradient(
+                    145.,
+                    linear_color_stop(stage_glow, 0.0),
+                    linear_color_stop(stage_bg, 0.85),
+                )),
+                StageBackground::Horizon => el.bg(linear_gradient(
+                    180.,
+                    linear_color_stop(stage_glow, 0.0),
+                    linear_color_stop(stage_bg, 0.72),
+                )),
+            })
             .p(px(STAGE_PADDING))
             .on_mouse_down(
                 MouseButton::Left,
@@ -2525,7 +2623,31 @@ impl Render for PreviewView {
                                 }
                                 rects
                             },
-                            move |_, rects, window, cx| {
+                            move |stage_bounds, rects, window, cx| {
+                                if stage_style == StageBackground::StudioGrid {
+                                    let step = 36.0_f32;
+                                    let grid_color = foreground.opacity(0.035);
+                                    let mut x = f32::from(stage_bounds.origin.x);
+                                    let right = x + f32::from(stage_bounds.size.width);
+                                    while x < right {
+                                        let line = Bounds::new(
+                                            point(px(x), stage_bounds.origin.y),
+                                            size(px(1.), stage_bounds.size.height),
+                                        );
+                                        window.paint_quad(fill(line, grid_color));
+                                        x += step;
+                                    }
+                                    let mut y = f32::from(stage_bounds.origin.y);
+                                    let bottom = y + f32::from(stage_bounds.size.height);
+                                    while y < bottom {
+                                        let line = Bounds::new(
+                                            point(stage_bounds.origin.x, px(y)),
+                                            size(stage_bounds.size.width, px(1.)),
+                                        );
+                                        window.paint_quad(fill(line, grid_color));
+                                        y += step;
+                                    }
+                                }
                                 for (canvas, rect) in &rects {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
                                         #[cfg(target_os = "macos")]
@@ -2535,6 +2657,12 @@ impl Render for PreviewView {
                                             log::warn!("paint_image falló: {err:#}");
                                         }
                                     }
+                                    // Marco sutil de 1 px para delimitar el lienzo sobre fondos oscuros.
+                                    let frame_border = Bounds::new(
+                                        point(rect.origin.x - px(1.), rect.origin.y - px(1.)),
+                                        size(rect.size.width + px(2.), rect.size.height + px(2.)),
+                                    );
+                                    window.paint_quad(outline(frame_border, border_color.opacity(0.8), BorderStyle::Solid));
                                 }
                                 if rects.len() > 1 {
                                     for (canvas, rect) in &rects {
@@ -3090,8 +3218,8 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
     } else if audio.mic_enabled && !mic_live {
         problems.push(
             tr(
-                "El micrófono no recibe señal: revisa que esté conectado y que Midulive tenga permiso.",
-                "The microphone has no signal: check that it's connected and that Midulive has permission.",
+                "El micrófono no recibe señal: revisa que esté conectado y que JhonLive tenga permiso.",
+                "The microphone has no signal: check that it's connected and that JhonLive has permission.",
             )
             .into(),
         );
@@ -3279,15 +3407,21 @@ impl Dock {
                         weak.update(cx, |m, cx| dialogs::add_source(m, kind, window, cx)).ok();
                     })
                 };
-                menu.item(item(tr("Captura de pantalla", "Screen capture"), AppIcon::Monitor.icon(), dialogs::NewSource::Display))
+                let menu = menu.item(item(tr("Captura de pantalla", "Screen capture"), AppIcon::Monitor.icon(), dialogs::NewSource::Display))
                     .item(item(tr("Captura de ventana", "Window capture"), AppIcon::Window.icon(), dialogs::NewSource::Window))
                     .item(item(tr("Cámara", "Camera"), AppIcon::Camera.icon(), dialogs::NewSource::Camera))
                     .separator()
                     .item(item(tr("Imagen", "Image"), AppIcon::Image.icon(), dialogs::NewSource::Image))
                     .item(item(tr("Vídeo", "Video"), AppIcon::Film.icon(), dialogs::NewSource::Video))
                     .item(item(tr("Texto", "Text"), AppIcon::Type.icon(), dialogs::NewSource::Text))
-                    .item(item("Color", Icon::new(IconName::Palette), dialogs::NewSource::Color))
-                    .item(item(tr("Cuenta atrás", "Countdown"), AppIcon::Timer.icon(), dialogs::NewSource::Countdown))
+                    .item(item("Color", Icon::new(IconName::Palette), dialogs::NewSource::Color));
+                let menu = if cfg!(target_os = "linux") {
+                    menu.item(item(tr("Fondo", "Background"), Icon::new(IconName::Palette), dialogs::NewSource::Background))
+                        .item(item("Panel", Icon::new(IconName::Palette), dialogs::NewSource::Panel))
+                } else {
+                    menu
+                };
+                menu.item(item(tr("Cuenta atrás", "Countdown"), AppIcon::Timer.icon(), dialogs::NewSource::Countdown))
                     .item(item("Chat", AppIcon::MessagesSquare.icon(), dialogs::NewSource::ChatFeed))
                     .item(item(tr("Chat individual", "Chat message"), AppIcon::MessageSquare.icon(), dialogs::NewSource::Chat))
                     .item(item(tr("Alertas de Twitch", "Twitch alerts"), super::twitch_glyph(), dialogs::NewSource::TwitchAlerts))
@@ -3630,10 +3764,17 @@ impl Dock {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .truncate()
-                    .child(tr(
-                        "Todo lo que suena en el Mac (excepto Midulive)",
-                        "Everything playing on the Mac (except Midulive)",
-                    ))
+                    .child(if cfg!(target_os = "macos") {
+                        tr(
+                            "Todo lo que suena en el Mac (excepto JhonLive)",
+                            "Everything playing on the Mac (except JhonLive)",
+                        )
+                    } else {
+                        tr(
+                            "Todo lo que suena en este equipo (excepto JhonLive)",
+                            "Everything playing on this computer (except JhonLive)",
+                        )
+                    })
                     .into_any_element(),
                 audio.system_enabled,
                 audio.system_muted,
@@ -3692,8 +3833,8 @@ impl Dock {
                 let live = format!("{on_air} · {} kbps{dropped}", s.kbps);
                 let tiktok_note = (dest.platform == Platform::TikTok).then(|| {
                     tr(
-                        "Midulive está enviando vídeo por RTMP. Esto no confirma que el LIVE ya sea público; si TikTok pide confirmarlo, hazlo en TikTok LIVE Center.",
-                        "Midulive is sending RTMP video. This does not confirm the LIVE is public yet; if TikTok asks to confirm, do it in TikTok LIVE Center.",
+                        "JhonLive está enviando vídeo por RTMP. Esto no confirma que el LIVE ya sea público; si TikTok pide confirmarlo, hazlo en TikTok LIVE Center.",
+                        "JhonLive is sending RTMP video. This does not confirm the LIVE is public yet; if TikTok asks to confirm, do it in TikTok LIVE Center.",
                     )
                     .to_string()
                 });

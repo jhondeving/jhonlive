@@ -4157,6 +4157,85 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jhonlive"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrayvec",
+ "ashpd",
+ "async-channel",
+ "bytes",
+ "chrono",
+ "cosmic-text",
+ "crossbeam-channel",
+ "dirs 7.0.0",
+ "dispatch2",
+ "eframe",
+ "fast_image_resize",
+ "futures-util",
+ "getrandom 0.3.4",
+ "gpui-kit",
+ "gpui-pre",
+ "gstreamer",
+ "gstreamer-allocators",
+ "gstreamer-app",
+ "gstreamer-video",
+ "image",
+ "jhonlive-platform",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-image 0.3.2",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "parking_lot 0.13.0",
+ "rustix 1.1.6",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "smallvec",
+ "tempfile",
+ "tokio",
+ "webpki-roots",
+]
+
+[[package]]
+name = "jhonlive-platform"
+version = "0.1.0"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
+ "gstreamer",
+ "gstreamer-allocators",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-audio-toolbox",
+ "objc2-av-foundation",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-image 0.3.2",
+ "objc2-core-media",
+ "objc2-core-text",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-io-surface",
+ "objc2-metal 0.3.2",
+ "objc2-screen-capture-kit",
+ "objc2-video-toolbox",
+ "objc2-vision",
+ "objc2-web-kit",
+ "tempfile",
+]
+
+[[package]]
 name = "jni"
 version = "0.22.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4622,85 +4701,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "midulive"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arrayvec",
- "ashpd",
- "async-channel",
- "bytes",
- "chrono",
- "cosmic-text",
- "crossbeam-channel",
- "dirs 7.0.0",
- "dispatch2",
- "eframe",
- "fast_image_resize",
- "futures-util",
- "getrandom 0.3.4",
- "gpui-kit",
- "gpui-pre",
- "gstreamer",
- "gstreamer-allocators",
- "gstreamer-app",
- "gstreamer-video",
- "image",
- "log",
- "midulive-platform",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-image 0.3.2",
- "objc2-core-media",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
- "parking_lot 0.13.0",
- "rustix 1.1.6",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "smallvec",
- "tempfile",
- "tokio",
- "webpki-roots",
-]
-
-[[package]]
-name = "midulive-platform"
-version = "0.1.0"
-dependencies = [
- "block2 0.6.2",
- "dispatch2",
- "gstreamer",
- "gstreamer-allocators",
- "libc",
- "log",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-audio-toolbox",
- "objc2-av-foundation",
- "objc2-core-audio-types",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-image 0.3.2",
- "objc2-core-media",
- "objc2-core-text",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-io-surface",
- "objc2-metal 0.3.2",
- "objc2-screen-capture-kit",
- "objc2-video-toolbox",
- "objc2-vision",
- "objc2-web-kit",
- "tempfile",
 ]
 
 [[package]]

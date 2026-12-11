@@ -17,12 +17,12 @@ use crate::{
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_app_id("live.midu.Midulive")
+            .with_app_id("io.jhonlive.JhonLive")
             .with_inner_size([1040.0, 660.0])
             .with_min_inner_size([780.0, 520.0]),
         ..Default::default()
     };
-    eframe::run_native("Midulive", options, Box::new(|_| Ok(Box::new(Window::new()))))
+    eframe::run_native("JhonLive", options, Box::new(|_| Ok(Box::new(Window::new()))))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,7 +116,7 @@ impl Window {
         let ctx = ctx.clone();
         let (stop, stop_rx) = oneshot::channel();
         let (finished, result) = mpsc::channel();
-        let worker = std::thread::Builder::new().name("midulive-capture".into()).spawn(move || {
+        let worker = std::thread::Builder::new().name("jhonlive-capture".into()).spawn(move || {
             let redraw = ctx.clone();
             let preview = Box::new(move |frame| {
                 *frames.lock() = Some(frame);
@@ -192,13 +192,13 @@ impl Window {
                     // El backend conserva el MP4 parcial y lo indica en el error.
                     self.file = next_recording_path(&self.config);
                     if self.close_after_stop {
-                        eprintln!("Midulive: {error:#}");
+                        eprintln!("JhonLive: {error:#}");
                     }
                     self.error = Some(format!("{error:#}"));
                 }
                 Err(error) => {
                     if self.close_after_stop {
-                        eprintln!("Midulive: {error:#}");
+                        eprintln!("JhonLive: {error:#}");
                     }
                     self.error = Some(format!("{error:#}"));
                 }
@@ -410,7 +410,7 @@ impl eframe::App for Window {
         });
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("Midulive");
+                ui.heading("JhonLive");
                 let can_stop = self.session.as_ref().is_some_and(|session| session.stop.is_some());
                 if ui.add_enabled(can_stop, egui::Button::new("Detener")).clicked() {
                     self.stop();
@@ -428,5 +428,5 @@ impl eframe::App for Window {
 
 fn next_recording_path(config: &Config) -> String {
     let time = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
-    Path::new(&config.output.record_dir).join(format!("Midulive-{time}.mp4")).to_string_lossy().into_owned()
+    Path::new(&config.output.record_dir).join(format!("JhonLive-{time}.mp4")).to_string_lossy().into_owned()
 }

@@ -1,9 +1,8 @@
-//! Ventana «Acerca de Midulive»: versión, copyright, licencia y enlaces.
+//! Ventana «Acerca de JhonLive»: versión, atribución GPL-3.0, licencia y enlaces.
 //!
-//! Son los avisos legales que pide la GPL-3.0 a una app con interfaz (sección 0,
-//! «Appropriate Legal Notices»): el copyright, que no hay garantía, que se puede
-//! redistribuir con esa licencia y cómo leerla. Aquí va también la atribución que
-//! exigen los términos adicionales de `NOTICE.md` a quien parta de Midulive.
+//! Cumple los avisos legales que exige la GPL-3.0 (sección 0, «Appropriate Legal Notices»)
+//! y la atribución obligatoria de los términos adicionales de `NOTICE.md` (sección 7(b))
+//! hacia Midulive de midudev.
 
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -11,13 +10,13 @@ use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-const REPO: &str = "https://github.com/midudev/midulive";
+const UPSTREAM_REPO: &str = "https://github.com/midudev/midulive";
 
 pub fn open(window: &mut Window, cx: &mut App) {
     if window.has_active_dialog(cx) {
         return;
     }
-    window.open_dialog(cx, |dialog, _, cx| dialog.w(px(460.)).child(body(cx)));
+    window.open_dialog(cx, |dialog, _, cx| dialog.w(px(480.)).child(body(cx)));
 }
 
 fn body(cx: &App) -> Div {
@@ -30,36 +29,47 @@ fn body(cx: &App) -> Div {
         .items_center()
         .text_center()
         .pb_2()
+        .child(img("jhonlive/icon.png").size(px(56.)).rounded(px(12.)))
         .child(
             v_flex()
                 .items_center()
-                .child(div().text_lg().font_semibold().child("Midulive"))
+                .child(div().text_lg().font_semibold().child("JhonLive"))
                 .child(
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(trf!("Versión {} · por midudev", "Version {} · by midudev", env!("CARGO_PKG_VERSION"))),
+                        .child(trf!(
+                            "Versión {} · Estudio nativo de emisión para Linux",
+                            "Version {} · Native live streaming studio for Linux",
+                            env!("CARGO_PKG_VERSION")
+                        )),
                 ),
         )
-        .child(div().text_sm().child("Copyright © 2026 Miguel Ángel Durán (midudev)"))
+        .child(
+            div()
+                .text_xs()
+                .font_medium()
+                .child("Based on Midulive by midudev (https://github.com/midudev/midulive)"),
+        )
+        .child(div().text_xs().text_color(theme.muted_foreground).child(
+            "Copyright © 2026 Miguel Ángel Durán (midudev) · JhonLive Linux port & contributors",
+        ))
         .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
-            "Software libre: puedes redistribuirlo y modificarlo según la GNU General Public License versión 3, \
-             con los términos adicionales de atribución y marca de NOTICE.md. Se ofrece SIN NINGUNA GARANTÍA.",
-            "Free software: you can redistribute and modify it under the GNU General Public License version 3, \
-             with the additional attribution and trademark terms in NOTICE.md. It comes with ABSOLUTELY NO WARRANTY.",
+            "Software libre bajo GNU General Public License v3 (GPL-3.0-only) con los términos adicionales de atribución y marca de NOTICE.md. Se ofrece SIN NINGUNA GARANTÍA.",
+            "Free software under GNU General Public License v3 (GPL-3.0-only) with the additional attribution and trademark terms in NOTICE.md. It comes with ABSOLUTELY NO WARRANTY.",
         )))
         .child(
             h_flex()
                 .gap_1()
                 .flex_wrap()
                 .justify_center()
-                .child(link("about-source", tr("Código fuente", "Source code"), REPO.into()))
-                .child(link("about-license", tr("Licencia", "License"), format!("{REPO}/blob/main/LICENSE")))
-                .child(link("about-notice", tr("Términos adicionales", "Additional terms"), format!("{REPO}/blob/main/NOTICE.md")))
+                .child(link("about-upstream", tr("Proyecto base (Midulive)", "Upstream (Midulive)"), UPSTREAM_REPO.into()))
+                .child(link("about-license", tr("Licencia GPL-3.0", "GPL-3.0 License"), format!("{UPSTREAM_REPO}/blob/main/LICENSE")))
+                .child(link("about-notice", tr("Términos adicionales", "Additional terms"), format!("{UPSTREAM_REPO}/blob/main/NOTICE.md")))
                 .child(link(
                     "about-third-party",
                     tr("Licencias de terceros", "Third-party licenses"),
-                    format!("{REPO}/blob/main/THIRD_PARTY_LICENSES.md"),
+                    format!("{UPSTREAM_REPO}/blob/main/THIRD_PARTY_LICENSES.md"),
                 )),
         )
 }

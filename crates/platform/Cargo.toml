@@ -1,9 +1,9 @@
 [package]
-name = "midulive-platform"
+name = "jhonlive-platform"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "Capa segura sobre las APIs del sistema que usa Midulive (todo el FFI `unsafe` vive aquí)."
+description = "Capa segura sobre las APIs del sistema que usa JhonLive (todo el FFI `unsafe` vive aquí)."
 publish = false
 
 [lib]

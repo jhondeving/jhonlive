@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=JhonLive
+Comment=Native Linux live streaming and recording studio
+Exec=jhonlive
+Icon=io.jhonlive.JhonLive
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+StartupWMClass=io.jhonlive.JhonLive
+Keywords=stream;obs;rtmp;twitch;youtube;facebook;tiktok;record;

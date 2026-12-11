@@ -36,9 +36,9 @@ const BROWSER_CANDIDATES: &[&str] = &[
     "microsoft-edge",
 ];
 
-/// Busca un ejecutable Chromium compatible en `$MIDULIVE_BROWSER_BIN` o `$PATH`.
+/// Busca un ejecutable Chromium compatible en `$JHONLIVE_BROWSER_BIN` o `$PATH`.
 pub fn find_browser_binary() -> Option<PathBuf> {
-    if let Some(custom) = std::env::var_os("MIDULIVE_BROWSER_BIN") {
+    if let Some(custom) = std::env::var_os("JHONLIVE_BROWSER_BIN") {
         let p = PathBuf::from(custom);
         if p.is_file() {
             return Some(p);
@@ -82,7 +82,7 @@ fn run_browser(
         return Ok(());
     };
     let bin = find_browser_binary()
-        .context("no se encontró Chromium/Chrome/Brave en el sistema (instala chromium o define MIDULIVE_BROWSER_BIN)")?;
+        .context("no se encontró Chromium/Chrome/Brave en el sistema (instala chromium o define JHONLIVE_BROWSER_BIN)")?;
     let port = pick_free_port()?;
     let profile_dir = tempfile::Builder::new().prefix("midulive-web-").tempdir()?;
     let width = spec.width.clamp(64, 3840);

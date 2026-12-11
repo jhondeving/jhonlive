@@ -27,7 +27,7 @@ Uso de Midulive en Linux:
   midulive [--gui]                         (ventana principal)
   midulive --simple-ui                     (ventana alternativa)
   midulive --record <archivo.mp4> [--no-mic]
-  midulive --stream <url-rtmp-o-rtmps> [--no-mic]  (clave en MIDULIVE_STREAM_KEY)
+  jhonlive --stream <url-rtmp-o-rtmps> [--no-mic]  (clave en JHONLIVE_STREAM_KEY)
   midulive --import-obs --dry-run [--obs-dir <carpeta>]
 
 Selecciona la pantalla o ventana en el diálogo del escritorio.
@@ -137,8 +137,8 @@ pub(super) fn record_output(path: &Path) -> Result<Output> {
 }
 
 fn stream_output(server: &str) -> Result<Output> {
-    let key = std::env::var("MIDULIVE_STREAM_KEY").unwrap_or_default();
-    stream_destination(server, &key).context("para emitir desde la terminal, pasa la clave en MIDULIVE_STREAM_KEY")
+    let key = std::env::var("JHONLIVE_STREAM_KEY").unwrap_or_default();
+    stream_destination(server, &key).context("para emitir desde la terminal, pasa la clave en JHONLIVE_STREAM_KEY")
 }
 
 pub(crate) fn stream_parts(server: &str, key: &str) -> Result<(RtmpUrl, String)> {

@@ -232,7 +232,7 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
     };
     let mut parts = request_line.split_whitespace();
     if parts.next() != Some("GET") {
-        respond(&mut stream, "405 Method Not Allowed", "Midulive", "");
+        respond(&mut stream, "405 Method Not Allowed", "JhonLive", "");
         return Ok(None);
     }
     let target = parts.next().unwrap_or("/");
@@ -240,7 +240,7 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
     let param = |name: &str| params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     let (code, error) = (param("code"), param("error"));
     if code.is_none() && error.is_none() {
-        respond(&mut stream, "404 Not Found", "Midulive", "");
+        respond(&mut stream, "404 Not Found", "JhonLive", "");
         return Ok(None);
     }
     if param("state").as_deref() != Some(state) {

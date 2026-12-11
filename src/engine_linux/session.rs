@@ -60,7 +60,7 @@ impl Worker {
         let config = config.clone();
         let shared = shared.clone();
         let encoder_slot = encoder_tx.clone();
-        let thread = std::thread::Builder::new().name("midulive-linux-output".into()).spawn(move || {
+        let thread = std::thread::Builder::new().name("jhonlive-linux-output".into()).spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -113,14 +113,14 @@ impl Worker {
 
     pub fn record_command(config: &Config) -> Result<(PathBuf, Control)> {
         let time = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
-        let path = Path::new(&config.output.record_dir).join(format!("Midulive_{time}_{}.mp4", crate::config::new_id()));
+        let path = Path::new(&config.output.record_dir).join(format!("JhonLive_{time}_{}.mp4", crate::config::new_id()));
         let (path, temp) = linux::recording_parts(&path)?;
         Ok((path.clone(), Control::Record { path, temp }))
     }
 
     pub fn save_replay(&self, dir: &str) -> Result<PathBuf> {
         let time = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
-        let path = Path::new(dir).join(format!("Midulive_Replay_{time}.mp4"));
+        let path = Path::new(dir).join(format!("JhonLive_Replay_{time}.mp4"));
         self.send(Control::SaveReplay(path.clone()))?;
         Ok(path)
     }
@@ -144,32 +144,37 @@ fn build_output_pipeline(config: &Config, allow_mic: bool, allow_system: bool) -
     let (vert_w, vert_h) = (config.vertical.width.max(360), config.vertical.height.max(640));
 
     let main_enc = encoders::select_h264(config, main_w, main_h, config.output.video_bitrate_kbps, "encoder");
-    let vert_enc = encoders::select_h264(config, vert_w, vert_h, config.vertical.bitrate_kbps.max(1500), "encoder_vertical");
 
     let mut description = format!(
         "appsrc name=video_src is-live=true do-timestamp=true format=time \
          caps=video/x-raw,format=BGRA,width={main_w},height={main_h},framerate={frame_rate}/1,pixel-aspect-ratio=1/1 \
          ! queue leaky=downstream max-size-buffers=2 \
          ! valve name=encoding_gate drop=true drop-mode=forward-sticky-events \
-         ! videorate ! {} \
-         ! {} ! {} ! h264parse \
+         ! videorate skip-to-first=true max-duplication-time=100000000 ! {} \
+         ! {} ! {} ! h264parse config-interval=-1 \
          ! video/x-h264,stream-format=avc,alignment=au \
-         ! tee name=video_encoded allow-not-linked=true \
-         appsrc name=video_src_vertical is-live=true do-timestamp=true format=time \
-         caps=video/x-raw,format=BGRA,width={vert_w},height={vert_h},framerate={frame_rate}/1,pixel-aspect-ratio=1/1 \
-         ! queue leaky=downstream max-size-buffers=2 \
-         ! valve name=encoding_gate_vertical drop=true drop-mode=forward-sticky-events \
-         ! videorate ! {} \
-         ! {} ! {} ! h264parse \
-         ! video/x-h264,stream-format=avc,alignment=au \
-         ! tee name=video_encoded_vertical allow-not-linked=true",
+         ! tee name=video_encoded allow-not-linked=true",
         main_enc.converter,
         main_enc.caps,
         main_enc.element,
-        vert_enc.converter,
-        vert_enc.caps,
-        vert_enc.element,
     );
+
+    if config.vertical.enabled {
+        let vert_enc = encoders::select_h264(config, vert_w, vert_h, config.vertical.bitrate_kbps.max(1500), "encoder_vertical");
+        description.push_str(&format!(
+            " appsrc name=video_src_vertical is-live=true do-timestamp=true format=time \
+             caps=video/x-raw,format=BGRA,width={vert_w},height={vert_h},framerate={frame_rate}/1,pixel-aspect-ratio=1/1 \
+             ! queue leaky=downstream max-size-buffers=2 \
+             ! valve name=encoding_gate_vertical drop=true drop-mode=forward-sticky-events \
+             ! videorate skip-to-first=true max-duplication-time=100000000 ! {} \
+             ! {} ! {} ! h264parse config-interval=-1 \
+             ! video/x-h264,stream-format=avc,alignment=au \
+             ! tee name=video_encoded_vertical allow-not-linked=true",
+            vert_enc.converter,
+            vert_enc.caps,
+            vert_enc.element,
+        ));
+    }
 
     let has_pulse = gst::ElementFactory::find("pulsesrc").is_some();
     let has_dyn = gst::ElementFactory::find("audiodynamic").is_some();
@@ -237,6 +242,16 @@ fn build_output_pipeline_with_fallback(config: &Config) -> Result<gst::Pipeline>
     bail!("no se pudo inicializar el pipeline de salida de GStreamer")
 }
 
+/// Envoltorio zero-copy para entregar un `Arc<SourceFrame>` directamente a GStreamer
+/// sin `malloc` ni `memcpy` (ahorra ~500 MB/s en 1080p60).
+struct SharedFrameBytes(Arc<SourceFrame>);
+
+impl AsRef<[u8]> for SharedFrameBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.bgra
+    }
+}
+
 fn spawn_appsrc_feeder(
     name: &str,
     appsrc: gstreamer_app::AppSrc,
@@ -247,14 +262,7 @@ fn spawn_appsrc_feeder(
         while !stop.load(Ordering::Relaxed) {
             match frame_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(frame) => {
-                    let Ok(mut buffer) = gst::Buffer::with_size(frame.bgra.len()) else {
-                        continue;
-                    };
-                    if let Some(buf_mut) = buffer.get_mut()
-                        && let Ok(mut map) = buf_mut.map_writable()
-                    {
-                        map.copy_from_slice(&frame.bgra);
-                    }
+                    let buffer = gst::Buffer::from_slice(SharedFrameBytes(frame));
                     if appsrc.push_buffer(buffer).is_err() {
                         break;
                     }
@@ -280,15 +288,18 @@ async fn run(
         .context("falta video_src")?
         .downcast::<gstreamer_app::AppSrc>()
         .map_err(|_| anyhow!("video_src no es AppSrc"))?;
-    let vert_src = pipeline
-        .by_name("video_src_vertical")
-        .context("falta video_src_vertical")?
-        .downcast::<gstreamer_app::AppSrc>()
-        .map_err(|_| anyhow!("video_src_vertical no es AppSrc"))?;
 
     let stop_feeders = Arc::new(AtomicBool::new(false));
-    let feeder_main = spawn_appsrc_feeder("midulive-appsrc-main", main_src, main_rx, stop_feeders.clone())?;
-    let feeder_vert = spawn_appsrc_feeder("midulive-appsrc-vert", vert_src, vert_rx, stop_feeders.clone())?;
+    let feeder_main = spawn_appsrc_feeder("jhonlive-appsrc-main", main_src, main_rx, stop_feeders.clone())?;
+    let feeder_vert = if let Some(vert_el) = pipeline.by_name("video_src_vertical") {
+        let vert_src = vert_el
+            .downcast::<gstreamer_app::AppSrc>()
+            .map_err(|_| anyhow!("video_src_vertical no es AppSrc"))?;
+        Some(spawn_appsrc_feeder("jhonlive-appsrc-vert", vert_src, vert_rx, stop_feeders.clone())?)
+    } else {
+        drop(vert_rx);
+        None
+    };
 
     let replay = ReplayBuffer::new(DEFAULT_REPLAY_SECS);
     if let Some(tee) = pipeline.by_name("video_encoded")
@@ -331,7 +342,9 @@ async fn run(
     outputs.stop_stream();
     let _ = pipeline.set_state(gst::State::Null);
     let _ = feeder_main.join();
-    let _ = feeder_vert.join();
+    if let Some(feeder_vert) = feeder_vert {
+        let _ = feeder_vert.join();
+    }
     result
 }
 
@@ -456,6 +469,17 @@ impl<'a> Outputs<'a> {
             _ => (),
         }
         self.update_gate();
+        // Tras abrir la compuerta, solicita un keyframe inmediato para que el
+        // archivo MP4 o el directo RTMP arranque sin esperar al siguiente GOP.
+        if self.record.is_some() {
+            Branch::request_keyframe(self.pipeline, "video_encoded");
+        }
+        if self.streams.values().any(|s| s.canvas == Canvas::Main && s.branch.is_some()) {
+            Branch::request_keyframe(self.pipeline, "video_encoded");
+        }
+        if self.streams.values().any(|s| s.canvas == Canvas::Vertical && s.branch.is_some()) {
+            Branch::request_keyframe(self.pipeline, "video_encoded_vertical");
+        }
     }
 
     fn stop_destination(&mut self, id: u64) {
@@ -669,12 +693,16 @@ impl<'a> Outputs<'a> {
                     stats.record_error = Some(tr("Falló la escritura del MP4.", "Could not write the MP4.").into());
                     self.update_gate();
                 } else {
-                    log::warn!("GStreamer error: {} ({:?})", err.error(), err.debug());
-                    bail!("{}", err.error());
+                    let msg = sanitize_all_keys(&err.error().to_string(), &self.streams);
+                    let dbg = err.debug().map(|d| sanitize_all_keys(d.as_str(), &self.streams));
+                    log::warn!("GStreamer error: {msg} ({dbg:?})");
+                    bail!("{msg}");
                 }
             }
             gst::MessageView::Warning(warning) => {
-                log::warn!("GStreamer warning: {} ({:?})", warning.error(), warning.debug());
+                let msg = sanitize_all_keys(&warning.error().to_string(), &self.streams);
+                let dbg = warning.debug().map(|d| sanitize_all_keys(d.as_str(), &self.streams));
+                log::warn!("GStreamer warning: {msg} ({dbg:?})");
             }
             gst::MessageView::Eos(..) => return Ok(self.streams.is_empty() && self.record.is_none()),
             gst::MessageView::Element(element) => {
@@ -717,6 +745,17 @@ fn sanitize_stream_error(message: &str, key: &str) -> String {
     } else {
         message.replace(trimmed, "[clave oculta]")
     }
+}
+
+fn sanitize_all_keys(message: &str, streams: &HashMap<u64, StreamEntry>) -> String {
+    let mut sanitized = message.to_string();
+    for entry in streams.values() {
+        let key = entry.key.trim();
+        if !key.is_empty() {
+            sanitized = sanitized.replace(key, "[clave oculta]");
+        }
+    }
+    sanitized
 }
 
 fn read_proc_rss_mb() -> Option<f32> {
@@ -821,7 +860,11 @@ impl Branch {
     ) -> Result<Self> {
         let recording = file.is_some();
         let audio = pipeline.by_name("audio_encoded");
-        let (mux, sink_name) = if recording { ("mp4mux", "filesink") } else { ("flvmux streamable=true", "rtmp2sink") };
+        let (mux, sink_name) = if recording {
+            ("mp4mux start-time-selection=first faststart=true", "filesink")
+        } else {
+            ("flvmux streamable=true", "rtmp2sink")
+        };
         let video_pad = if recording { "video_0" } else { "video" };
         let audio_pad = if recording { "audio_0" } else { "audio" };
         let queue = if recording {
@@ -870,11 +913,7 @@ impl Branch {
             }
             let video_tee = pipeline.by_name(video_tee_name).context("falta el tee de vídeo")?;
             branch.link(video_tee.clone(), "video_input", true)?;
-            // Solicita un keyframe inmediato al codificador para que la grabación/emisión arranque al instante.
-            let fku = gst::event::CustomUpstream::new(
-                gst::Structure::builder("GstForceKeyUnit").field("all-headers", true).build(),
-            );
-            let _ = video_tee.send_event(fku);
+            Self::request_keyframe(pipeline, video_tee_name);
             Ok::<(), anyhow::Error>(())
         })();
         if let Err(error) = result {
@@ -882,6 +921,15 @@ impl Branch {
             return Err(error);
         }
         Ok(branch)
+    }
+
+    fn request_keyframe(pipeline: &gst::Pipeline, video_tee_name: &str) {
+        if let Some(video_tee) = pipeline.by_name(video_tee_name) {
+            let fku = gst::event::CustomUpstream::new(
+                gst::Structure::builder("GstForceKeyUnit").field("all-headers", true).build(),
+            );
+            let _ = video_tee.send_event(fku);
+        }
     }
 
     fn link(&mut self, tee: gst::Element, queue: &str, video: bool) -> Result<()> {
@@ -1080,10 +1128,48 @@ mod tests {
             .await
             .context("timeout al detener grabación (posible deadlock)")???;
 
-            let mp4 = std::fs::read(&file)?;
-            for tag in [b"moov", b"avc1"] {
-                ensure!(mp4.windows(tag.len()).any(|w| w == tag), "falta {tag:?} en el MP4 grabado");
-            }
+            let verify_mp4 = |path: &Path| -> Result<()> {
+                let mp4 = std::fs::read(path)?;
+                let moov = mp4.windows(4).position(|w| w == b"moov").context("falta átomo moov en el MP4")?;
+                let mdat = mp4.windows(4).position(|w| w == b"mdat").context("falta átomo mdat en el MP4")?;
+                ensure!(mp4.windows(4).any(|w| w == b"avc1"), "falta pista avc1 en el MP4");
+                ensure!(moov < mdat, "faststart debe colocar moov antes de mdat");
+                if let Ok(dec) = std::process::Command::new("ffmpeg")
+                    .args(["-v", "error", "-i"])
+                    .arg(path)
+                    .args(["-f", "null", "-"])
+                    .output()
+                {
+                    let stderr = String::from_utf8_lossy(&dec.stderr);
+                    ensure!(dec.status.success() && stderr.trim().is_empty(), "ffmpeg detectó errores: {stderr}");
+                }
+                Ok(())
+            };
+            verify_mp4(&file)?;
+
+            // Segunda grabación en el mismo pipeline tras 1.2s con compuerta cerrada:
+            // comprueba que videorate no duplica frames del hueco y que el MP4 es reproducible.
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let file2 = dir.path().join("rec2.mp4");
+            let mut branch2 = Branch::connect(&pipeline, "video_encoded", None, Some(&file2))?;
+            pipeline.by_name("encoding_gate").unwrap().set_property("drop", false);
+            Branch::request_keyframe(&pipeline, "video_encoded");
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            pipeline.by_name("encoding_gate").unwrap().set_property("drop", true);
+
+            let pipe_clone2 = pipeline.clone();
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                tokio::task::spawn_blocking(move || {
+                    let res = branch2.finalize_blocking();
+                    branch2.remove(&pipe_clone2, res.is_err());
+                    res
+                }),
+            )
+            .await
+            .context("timeout en 2ª grabación")???;
+
+            verify_mp4(&file2)?;
             Ok(())
         }
         .await;

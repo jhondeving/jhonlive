@@ -1,4 +1,36 @@
-target
-dist
-.env.local
+# Build outputs & Rust
+/target
+/dist
+**/*.rs.bk
+*.pdb
+
+# Environment & local secrets
+.env
+.env.*
+config.json
+config.json.tmp
+
+# Local recordings & media test files
+*.mp4
+*.mkv
+*.flv
+*.mov
+*.webm
+*.ts
+
+# Logs & temporary files
+*.log
+*.tmp
+.jhonlive-*
+.midulive-*
+repomix-output.*
+
+# OS & editor artifacts
 .DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.superpowers/
+*.swp
+*.swo
+*~

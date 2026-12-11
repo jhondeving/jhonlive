@@ -1,17 +1,17 @@
 /// Ajustes que se incrustan al compilar (los leen `option_env!`). No van en el
 /// código: cada build usa los suyos, del entorno o de `.env.local` (ignorado por git).
 const BUILD_SETTINGS: [&str; 3] =
-    ["MIDULIVE_TWITCH_CLIENT_ID", "MIDULIVE_YOUTUBE_CLIENT_ID", "MIDULIVE_YOUTUBE_CLIENT_SECRET"];
+    ["JHONLIVE_TWITCH_CLIENT_ID", "JHONLIVE_YOUTUBE_CLIENT_ID", "JHONLIVE_YOUTUBE_CLIENT_SECRET"];
 
 fn main() {
     let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        // Incrusta Info.plist en el binario para que macOS muestre los diálogos de
-        // permisos (cámara, micrófono) también al ejecutar con `cargo run`, sin bundle.
         let plist = root.join("resources/Info.plist");
-        println!("cargo:rerun-if-changed={}", plist.display());
-        println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
+        if plist.exists() {
+            println!("cargo:rerun-if-changed={}", plist.display());
+            println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
+        }
     }
 
     // Lo que ya viene en el entorno manda sobre `.env.local`. Si el archivo no

@@ -446,6 +446,65 @@ fn stream_requires_a_configured_destination(cx: &mut TestAppContext) {
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn background_opens_the_inspector_and_preserves_the_foreground(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let title = main.update(cx, |m, cx| m.add_source(
+        "Título".into(),
+        SourceKind::Text { text: "En directo".into(), size: 64., rgb: 0xfff5e4 },
+        cx,
+    ));
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| dialogs::add_source(m, dialogs::NewSource::Background, window, cx));
+    }).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        frame(window, cx);
+        assert!(window.has_active_dialog(cx));
+    }).unwrap();
+    main.update(cx, |m, cx| {
+        let sources = &m.config.active_scene().sources;
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[1].id, title);
+        assert!(sources[0].background.is_some());
+        assert_eq!(m.selected, Some(sources[0].id));
+        for canvas in Canvas::ALL {
+            let (width, height) = m.config.canvas_size(canvas);
+            let layout = sources[0].layout(canvas);
+            assert_eq!((layout.x, layout.y, layout.w, layout.h), (0., 0., width as f32, height as f32));
+        }
+        m.undo(cx);
+        assert_eq!(m.config.active_scene().sources.iter().map(|source| source.id).collect::<Vec<_>>(), [title]);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn panel_is_editable_and_fits_both_canvases(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| dialogs::add_source(m, dialogs::NewSource::Panel, window, cx));
+    }).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        frame(window, cx);
+        assert!(window.has_active_dialog(cx));
+    }).unwrap();
+    main.update(cx, |m, cx| {
+        let panel = m.source(m.selected.unwrap()).unwrap();
+        assert_eq!(panel.background.unwrap().mode, crate::config::BackgroundMode::Solid);
+        assert_eq!(panel.effects.mask, crate::config::Mask::Rounded);
+        assert_eq!(panel.effects.border_width, 2.);
+        for canvas in Canvas::ALL {
+            let (width, height) = m.config.canvas_size(canvas);
+            let layout = panel.layout(canvas);
+            assert!(layout.x > 0. && layout.y > 0.);
+            assert!(layout.x + layout.w < width as f32 && layout.y + layout.h < height as f32);
+        }
+        m.undo(cx);
+        assert!(m.source(panel.id).is_none());
+    });
+}
+
 #[gpui_kit::test]
 fn side_handles_resize_one_axis_of_color_sources(cx: &mut TestAppContext) {
     let (_handle, main) = open(cx);

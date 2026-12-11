@@ -1,5 +1,5 @@
 [package]
-name = "midulive"
+name = "jhonlive"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
@@ -23,7 +23,7 @@ serde_json = "1.0.154"
 sha2 = "0.11"
 tempfile = "3.27.0"
 webpki-roots = "1.0.12"
-platform = { package = "midulive-platform", path = "crates/platform" }
+platform = { package = "jhonlive-platform", path = "crates/platform" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "screencast"] }

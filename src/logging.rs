@@ -57,9 +57,9 @@ fn timestamp() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string()
 }
 
-/// Carpeta del registro (`MIDULIVE_LOG_DIR` la cambia).
+/// Carpeta del registro (`JHONLIVE_LOG_DIR` la cambia).
 fn log_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("MIDULIVE_LOG_DIR") {
+    if let Some(dir) = std::env::var_os("JHONLIVE_LOG_DIR") {
         return Some(PathBuf::from(dir));
     }
     default_log_dir()

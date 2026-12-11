@@ -21,7 +21,7 @@ mod ui_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_ui_tests {
-    use super::{apply_theme, bind_keys, main_view};
+    use super::{apply_theme, bind_keys, dialogs, main_view};
     use crate::config::Config;
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
 
@@ -40,9 +40,61 @@ mod linux_ui_tests {
             let _ = window.draw(cx);
         }).unwrap();
     }
+
+    #[gpui_kit::test]
+    fn random_background_palette_changes_colors_in_one_undo_step(cx: &mut TestAppContext) {
+        let (handle, shell) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_theme(cx);
+            bind_keys(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| main_view::Shell::new(Config::default(), window, cx))
+            })
+        }).expect("abrir la ventana compartida");
+        let main = shell.read_with(cx, |shell, _| shell.main().clone());
+        let id = cx.update_window(handle, |_, window, cx| {
+            let _ = window.draw(cx);
+            main.update(cx, |m, cx| dialogs::add_source(m, dialogs::NewSource::Background, window, cx));
+            window.refresh();
+            let _ = window.draw(cx);
+            main.read(cx).selected.unwrap()
+        }).unwrap();
+        let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let read_source = |cx: &gpui_kit::VisualTestContext| main.read_with(cx, |m, _| m.source(id).unwrap());
+        let original = read_source(&cx);
+        let mut previous = original.clone();
+        let mut before_last_click = original.clone();
+        for _ in 0..2 {
+            let button = cx.debug_bounds("background-random-palette").expect("botón de paleta");
+            cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            let current = read_source(&cx);
+            assert_ne!(current.kind, previous.kind);
+            assert_eq!(current.rect(), original.rect());
+            assert_eq!(current.effects, original.effects);
+            let style = current.background.unwrap();
+            assert!(style.middle_rgb.is_some());
+            let original_style = original.background.unwrap();
+            assert_eq!(
+                (style.mode, style.center_x, style.center_y, style.radius),
+                (original_style.mode, original_style.center_x, original_style.center_y, original_style.radius),
+            );
+            before_last_click = std::mem::replace(&mut previous, current);
+        }
+        main.update(&mut cx, |m, cx| {
+            m.undo(cx);
+            assert_eq!(m.source(id).unwrap(), before_last_click);
+            m.undo(cx);
+            assert_eq!(m.source(id).unwrap(), original);
+        });
+    }
 }
 
-use crate::config::{Config, Platform};
+use crate::config::{Config, Platform, ThemePreset, UiAppearance, UiFont};
 #[cfg(target_os = "macos")]
 use crate::i18n::tr;
 use gpui_kit::component::{Icon, Sizable as _, Theme, ThemeMode, TitleBar};
@@ -50,7 +102,7 @@ use gpui_kit::*;
 use std::borrow::Cow;
 
 actions!(
-    midulive,
+    jhonlive,
     [
         Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, SaveReplay, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
         Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, Undo, Redo, CopyItem, PasteItem,
@@ -165,6 +217,8 @@ const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
     ("midulive/platforms/instagram.svg", include_bytes!("../../resources/platforms/instagram.svg")),
     ("midulive/platforms/tiktok.svg", include_bytes!("../../resources/platforms/tiktok.svg")),
     ("midulive/platforms/x.svg", include_bytes!("../../resources/platforms/x.svg")),
+    ("midulive/platforms/facebook.svg", include_bytes!("../../resources/platforms/facebook.svg")),
+    ("jhonlive/icon.png", include_bytes!("../../resources/jhonlive.png")),
 ];
 
 /// Morado de Twitch.
@@ -189,6 +243,7 @@ pub fn platform_logo_sized(platform: Platform, size: f32, muted: Hsla) -> AnyEle
         Platform::Instagram => "midulive/platforms/instagram.svg",
         Platform::TikTok => "midulive/platforms/tiktok.svg",
         Platform::X => "midulive/platforms/x.svg",
+        Platform::Facebook => "midulive/platforms/facebook.svg",
         Platform::Custom => {
             return div()
                 .flex()
@@ -220,8 +275,27 @@ impl AssetSource for AppAssets {
 }
 
 /// Colores propios que no forman parte del tema de componentes.
+/// Se actualizan al vuelo cuando el usuario cambia la paleta en Ajustes → Apariencia
+/// mediante atómicos sin bloqueos (coste nulo en el renderizado).
 pub mod palette {
     use gpui_kit::{Hsla, rgb};
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    static PANEL: AtomicU32 = AtomicU32::new(0x121216);
+    static ROW_HOVER: AtomicU32 = AtomicU32::new(0x1A1920);
+    static ROW_SELECTED: AtomicU32 = AtomicU32::new(0x262115);
+    static STAGE: AtomicU32 = AtomicU32::new(0x070709);
+    static STAGE_GLOW: AtomicU32 = AtomicU32::new(0x17140D);
+    static ACCENT: AtomicU32 = AtomicU32::new(0xD4AF37);
+
+    pub(super) fn set_dynamic(panel: u32, row_hover: u32, row_selected: u32, stage: u32, stage_glow: u32, accent: u32) {
+        PANEL.store(panel, Relaxed);
+        ROW_HOVER.store(row_hover, Relaxed);
+        ROW_SELECTED.store(row_selected, Relaxed);
+        STAGE.store(stage, Relaxed);
+        STAGE_GLOW.store(stage_glow, Relaxed);
+        ACCENT.store(accent, Relaxed);
+    }
 
     pub fn live() -> Hsla {
         rgb(0xE84552).into()
@@ -233,75 +307,241 @@ pub mod palette {
         rgb(0xF5C451).into()
     }
     pub fn panel() -> Hsla {
-        rgb(0x121216).into()
-    }
-    #[allow(dead_code)]
-    pub fn panel_header() -> Hsla {
-        rgb(0x16161B).into()
+        rgb(PANEL.load(Relaxed)).into()
     }
     pub fn row_hover() -> Hsla {
-        rgb(0x1A1920).into()
+        rgb(ROW_HOVER.load(Relaxed)).into()
     }
     pub fn row_selected() -> Hsla {
-        rgb(0x262115).into()
+        rgb(ROW_SELECTED.load(Relaxed)).into()
     }
     pub fn stage() -> Hsla {
-        rgb(0x070709).into()
+        rgb(STAGE.load(Relaxed)).into()
+    }
+    pub fn stage_glow() -> Hsla {
+        rgb(STAGE_GLOW.load(Relaxed)).into()
     }
     pub fn accent() -> Hsla {
-        rgb(0xD4AF37).into()
+        rgb(ACCENT.load(Relaxed)).into()
     }
 }
 
-fn apply_theme(cx: &mut App) {
-    #[cfg(target_os = "linux")]
-    let ui_font: SharedString = {
-        let available = cx.text_system().all_font_names();
-        ["Noto Sans", "Inter", "Cantarell", "Ubuntu", "DejaVu Sans", "Liberation Sans"]
-            .into_iter()
-            .find(|name| available.iter().any(|font| font == name))
-            .unwrap_or("sans-serif")
-            .into()
-    };
+struct ThemeTokens {
+    background: u32,
+    foreground: u32,
+    border: u32,
+    input: u32,
+    muted: u32,
+    muted_foreground: u32,
+    accent: u32,
+    accent_hover: u32,
+    accent_active: u32,
+    accent_foreground: u32,
+    secondary: u32,
+    secondary_hover: u32,
+    secondary_active: u32,
+    popover: u32,
+    title_bar: u32,
+    panel: u32,
+    row_hover: u32,
+    row_selected: u32,
+    stage: u32,
+    stage_glow: u32,
+}
+
+fn theme_tokens(preset: ThemePreset) -> ThemeTokens {
+    match preset {
+        ThemePreset::ObsidianGold => ThemeTokens {
+            background: 0x0B0B0E,
+            foreground: 0xF3EFE6,
+            border: 0x24221F,
+            input: 0x1D1C1A,
+            muted: 0x16161B,
+            muted_foreground: 0x9A9486,
+            accent: 0xD4AF37,
+            accent_hover: 0xE4C35A,
+            accent_active: 0xB89225,
+            accent_foreground: 0x0B0B0E,
+            secondary: 0x1A1A20,
+            secondary_hover: 0x23222A,
+            secondary_active: 0x2B2A34,
+            popover: 0x141419,
+            title_bar: 0x0E0E12,
+            panel: 0x121216,
+            row_hover: 0x1B1A20,
+            row_selected: 0x262115,
+            stage: 0x070709,
+            stage_glow: 0x18140C,
+        },
+        ThemePreset::MidnightCobalt => ThemeTokens {
+            background: 0x090B11,
+            foreground: 0xEEF2FF,
+            border: 0x1E2538,
+            input: 0x161B29,
+            muted: 0x121623,
+            muted_foreground: 0x8D9BB8,
+            accent: 0x5B8CFF,
+            accent_hover: 0x7AA3FF,
+            accent_active: 0x3D6FE6,
+            accent_foreground: 0x070A12,
+            secondary: 0x161B29,
+            secondary_hover: 0x1E2538,
+            secondary_active: 0x273049,
+            popover: 0x111521,
+            title_bar: 0x0C0F17,
+            panel: 0x0F131E,
+            row_hover: 0x171D2D,
+            row_selected: 0x182542,
+            stage: 0x06080D,
+            stage_glow: 0x0E172E,
+        },
+        ThemePreset::StudioEmerald => ThemeTokens {
+            background: 0x080C0B,
+            foreground: 0xECF7F2,
+            border: 0x1B2B25,
+            input: 0x131F1B,
+            muted: 0x111A17,
+            muted_foreground: 0x89A69B,
+            accent: 0x34D399,
+            accent_hover: 0x52E0AC,
+            accent_active: 0x1FB680,
+            accent_foreground: 0x06100C,
+            secondary: 0x141F1B,
+            secondary_hover: 0x1C2B26,
+            secondary_active: 0x243730,
+            popover: 0x0F1714,
+            title_bar: 0x0B100E,
+            panel: 0x0E1512,
+            row_hover: 0x15221D,
+            row_selected: 0x132C24,
+            stage: 0x050807,
+            stage_glow: 0x0C2019,
+        },
+        ThemePreset::CrimsonBroadcast => ThemeTokens {
+            background: 0x0C090B,
+            foreground: 0xF7EEF1,
+            border: 0x2B1E24,
+            input: 0x1F161B,
+            muted: 0x191216,
+            muted_foreground: 0xA88E99,
+            accent: 0xF43F5E,
+            accent_hover: 0xFB617B,
+            accent_active: 0xD62947,
+            accent_foreground: 0xFFFFFF,
+            secondary: 0x1E151A,
+            secondary_hover: 0x291D23,
+            secondary_active: 0x34242C,
+            popover: 0x161013,
+            title_bar: 0x100C0E,
+            panel: 0x140E11,
+            row_hover: 0x21171C,
+            row_selected: 0x311721,
+            stage: 0x080607,
+            stage_glow: 0x200E15,
+        },
+        ThemePreset::MinimalSlate => ThemeTokens {
+            background: 0x0B0C0F,
+            foreground: 0xF1F5F9,
+            border: 0x22252E,
+            input: 0x181A20,
+            muted: 0x14161B,
+            muted_foreground: 0x949BA8,
+            accent: 0xE2E8F0,
+            accent_hover: 0xF8FAFC,
+            accent_active: 0xCBD5E1,
+            accent_foreground: 0x0B0C0F,
+            secondary: 0x181A21,
+            secondary_hover: 0x21242D,
+            secondary_active: 0x2A2E3A,
+            popover: 0x13151A,
+            title_bar: 0x0E1014,
+            panel: 0x111318,
+            row_hover: 0x1A1D24,
+            row_selected: 0x232732,
+            stage: 0x07080A,
+            stage_glow: 0x141720,
+        },
+    }
+}
+
+fn resolve_ui_font(font: UiFont, cx: &App) -> SharedString {
+    let available = cx.text_system().all_font_names();
+    font.candidates()
+        .iter()
+        .copied()
+        .find(|name| available.iter().any(|installed| installed == name))
+        .or_else(|| {
+            UiFont::System
+                .candidates()
+                .iter()
+                .copied()
+                .find(|name| available.iter().any(|installed| installed == name))
+        })
+        .unwrap_or("sans-serif")
+        .into()
+}
+
+pub fn apply_appearance(appearance: UiAppearance, cx: &mut App) {
+    let tokens = theme_tokens(appearance.theme);
+    palette::set_dynamic(
+        tokens.panel,
+        tokens.row_hover,
+        tokens.row_selected,
+        tokens.stage,
+        tokens.stage_glow,
+        tokens.accent,
+    );
+    let ui_font = resolve_ui_font(appearance.font, cx);
+    let font_size = appearance.density.font_size();
+    let radius = appearance.density.radius();
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |t| {
         #[cfg(target_os = "linux")]
         {
             t.font_family = ui_font;
         }
-        t.background = rgb(0x0B0B0E).into();
-        t.foreground = rgb(0xF3EFE6).into();
-        t.border = rgb(0x24221F).into();
-        t.input = rgb(0x262421).into();
-        t.muted = rgb(0x18181E).into();
-        t.muted_foreground = rgb(0x9A9486).into();
-        t.primary = palette::accent();
-        t.primary_hover = rgb(0xE4C35A).into();
-        t.primary_active = rgb(0xB89225).into();
-        t.primary_foreground = rgb(0x0B0B0E).into();
-        t.ring = palette::accent();
-        t.button_primary = palette::accent();
-        t.button_primary_hover = rgb(0xE4C35A).into();
-        t.button_primary_active = rgb(0xB89225).into();
-        t.button_primary_foreground = rgb(0x0B0B0E).into();
+        #[cfg(target_os = "macos")]
+        if appearance.font != UiFont::System {
+            t.font_family = ui_font;
+        }
+        t.background = rgb(tokens.background).into();
+        t.foreground = rgb(tokens.foreground).into();
+        t.border = rgb(tokens.border).into();
+        t.input = rgb(tokens.input).into();
+        t.muted = rgb(tokens.muted).into();
+        t.muted_foreground = rgb(tokens.muted_foreground).into();
+        t.primary = rgb(tokens.accent).into();
+        t.primary_hover = rgb(tokens.accent_hover).into();
+        t.primary_active = rgb(tokens.accent_active).into();
+        t.primary_foreground = rgb(tokens.accent_foreground).into();
+        t.ring = rgb(tokens.accent).into();
+        t.button_primary = rgb(tokens.accent).into();
+        t.button_primary_hover = rgb(tokens.accent_hover).into();
+        t.button_primary_active = rgb(tokens.accent_active).into();
+        t.button_primary_foreground = rgb(tokens.accent_foreground).into();
         t.button_danger = palette::live();
         t.button_danger_hover = rgb(0xF25C68).into();
         t.button_danger_active = rgb(0xCC3340).into();
         t.button_danger_foreground = rgb(0xFFFFFF).into();
-        t.secondary = rgb(0x1B1B22).into();
-        t.secondary_hover = rgb(0x23232C).into();
-        t.secondary_active = rgb(0x2A2A35).into();
-        t.popover = rgb(0x15151A).into();
-        t.title_bar = rgb(0x0E0E12).into();
-        t.title_bar_border = rgb(0x24221F).into();
+        t.secondary = rgb(tokens.secondary).into();
+        t.secondary_hover = rgb(tokens.secondary_hover).into();
+        t.secondary_active = rgb(tokens.secondary_active).into();
+        t.popover = rgb(tokens.popover).into();
+        t.title_bar = rgb(tokens.title_bar).into();
+        t.title_bar_border = rgb(tokens.border).into();
         t.danger = palette::live();
         t.danger_hover = rgb(0xF25C68).into();
         t.danger_active = rgb(0xCC3340).into();
-        t.slider_bar = palette::accent();
-        t.radius = px(8.);
-        t.radius_lg = px(12.);
-        t.font_size = px(13.);
+        t.slider_bar = rgb(tokens.accent).into();
+        t.radius = px(radius);
+        t.radius_lg = px(radius + 4.);
+        t.font_size = px(font_size);
     });
+}
+
+#[cfg(test)]
+fn apply_theme(cx: &mut App) {
+    apply_appearance(UiAppearance::default(), cx);
 }
 
 fn bind_keys(cx: &mut App) {
@@ -328,19 +568,19 @@ fn bind_keys(cx: &mut App) {
         bind("secondary-+", Box::new(ChatZoomIn), None),
         bind("secondary-=", Box::new(ChatZoomIn), None),
         bind("secondary--", Box::new(ChatZoomOut), None),
-        KeyBinding::new("backspace", DeleteSelected, Some("Midulive")),
-        KeyBinding::new("delete", DeleteSelected, Some("Midulive")),
-        KeyBinding::new("left", NudgeLeft, Some("Midulive")),
-        KeyBinding::new("right", NudgeRight, Some("Midulive")),
-        KeyBinding::new("up", NudgeUp, Some("Midulive")),
-        KeyBinding::new("down", NudgeDown, Some("Midulive")),
+        KeyBinding::new("backspace", DeleteSelected, Some("JhonLive")),
+        KeyBinding::new("delete", DeleteSelected, Some("JhonLive")),
+        KeyBinding::new("left", NudgeLeft, Some("JhonLive")),
+        KeyBinding::new("right", NudgeRight, Some("JhonLive")),
+        KeyBinding::new("up", NudgeUp, Some("JhonLive")),
+        KeyBinding::new("down", NudgeDown, Some("JhonLive")),
         // En el contexto de la ventana principal: dentro de un campo de texto
         // ganan los atajos propios del campo (deshacer texto, copiar texto).
-        bind("secondary-z", Box::new(Undo), Some("Midulive")),
-        bind("secondary-shift-z", Box::new(Redo), Some("Midulive")),
-        bind("secondary-y", Box::new(Redo), Some("Midulive")),
-        bind("secondary-c", Box::new(CopyItem), Some("Midulive")),
-        bind("secondary-v", Box::new(PasteItem), Some("Midulive")),
+        bind("secondary-z", Box::new(Undo), Some("JhonLive")),
+        bind("secondary-shift-z", Box::new(Redo), Some("JhonLive")),
+        bind("secondary-y", Box::new(Redo), Some("JhonLive")),
+        bind("secondary-c", Box::new(CopyItem), Some("JhonLive")),
+        bind("secondary-v", Box::new(PasteItem), Some("JhonLive")),
     ]);
 }
 
@@ -350,12 +590,12 @@ pub fn set_menus(cx: &mut App) {
     let _ = cx;
     #[cfg(target_os = "macos")]
     cx.set_menus([
-        Menu::new("Midulive").items([
-            MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout),
+        Menu::new("JhonLive").items([
+            MenuItem::action(tr("Acerca de JhonLive", "About JhonLive"), ShowAbout),
             MenuItem::separator(),
             MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
             MenuItem::separator(),
-            MenuItem::action(tr("Salir de Midulive", "Quit Midulive"), Quit),
+            MenuItem::action(tr("Salir de JhonLive", "Quit JhonLive"), Quit),
         ]),
         Menu::new(tr("Edición", "Edit")).items([
             MenuItem::action(tr("Deshacer", "Undo"), Undo),
@@ -377,23 +617,23 @@ pub fn run() {
     gpui_kit::application().with_assets(AppAssets).with_quit_mode(QuitMode::LastWindowClosed).run(
         |cx: &mut App| {
             gpui_kit::init(cx);
-            apply_theme(cx);
             bind_keys(cx);
             // El idioma del sistema antes de cargar: una configuración nueva crea
             // su escena por defecto con el nombre en ese idioma.
             crate::i18n::apply(crate::i18n::Language::System);
             let config = Config::load();
+            apply_appearance(config.ui.appearance, cx);
             crate::i18n::apply(config.ui.language);
             set_menus(cx);
             let bounds = Bounds::centered(None, size(px(1320.), px(860.)), cx);
             let opened = gpui_kit::open_window(
                 WindowOptions {
                     #[cfg(target_os = "linux")]
-                    app_id: Some("live.midu.Midulive".into()),
+                    app_id: Some("io.jhonlive.JhonLive".into()),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(1040.), px(640.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Midulive".into()),
+                        title: Some("JhonLive".into()),
                         // gpui-component coloca los semáforos para una barra de 34 px (y = 9);
                         // la nuestra es más alta, así que los bajamos para centrarlos.
                         #[cfg(target_os = "macos")]

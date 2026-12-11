@@ -310,6 +310,9 @@ fn run_loop(
     let mut last_main_sig: Option<u64> = None;
     let mut last_vert_sig: Option<u64> = None;
     let mut fade: Option<FadeState> = None;
+    let mut buf_pool: Vec<Vec<u8>> = Vec::with_capacity(3);
+    let mut last_main_preview = Instant::now() - Duration::from_secs(1);
+    let mut last_vert_preview = Instant::now() - Duration::from_secs(1);
     let mut last_config_ver: u64 = 0;
     let mut last_vertical_active: Option<bool> = None;
     let mut last_countdown_sync = Instant::now();
@@ -450,6 +453,7 @@ fn run_loop(
                 || (has_main_out && last_main.as_ref().is_none_or(|f| f.width != out_w || f.height != out_h));
 
             if main_dirty {
+                let recycled = buf_pool.pop().unwrap_or_default();
                 let mut main_buf = compose_canvas(
                     Canvas::Main,
                     out_w,
@@ -466,6 +470,7 @@ fn run_loop(
                     twitch_alert.as_ref(),
                     Some(&mut health),
                     Some(&mut native_sizes),
+                    recycled,
                 );
                 updated_meta = true;
                 if let (Some(f), Some(alpha)) = (&fade, fade_alpha)
@@ -479,19 +484,33 @@ fn run_loop(
                 last_main_sig = Some(main_sig);
                 if !has_main_out && !keep_last_for_transition && show_main && (out_w, out_h) == (pw, ph) {
                     // Cero copias: mueve el buffer directamente a GPUI cuando no hay salida ni transición.
-                    last_main = None;
+                    if let Some(prev) = last_main.take()
+                        && let Ok(frame) = Arc::try_unwrap(prev)
+                        && buf_pool.len() < 3
+                    {
+                        buf_pool.push(frame.bgra);
+                    }
                     if let Some(render_image) = to_render_image(pw, ph, main_buf) {
                         *shared.preview_main.lock() = Some((render_image, Instant::now()));
+                        last_main_preview = Instant::now();
                         produced = true;
                     }
                 } else {
                     let main_frame = Arc::new(SourceFrame { width: out_w, height: out_h, bgra: main_buf });
-                    last_main = Some(main_frame.clone());
+                    if let Some(prev) = last_main.replace(main_frame.clone())
+                        && let Ok(frame) = Arc::try_unwrap(prev)
+                        && buf_pool.len() < 3
+                    {
+                        buf_pool.push(frame.bgra);
+                    }
 
                     if has_main_out && let Some(tx) = encoder_tx.lock().main.as_ref() {
                         let _ = tx.try_send(main_frame.clone());
                     }
-                    if show_main {
+                    // Durante emisión/grabación, el directo recibe el 100 % de los FPS nativos;
+                    // la vista previa de la UI se limita a 30 fps para ahorrar CPU de reescalado/GPU.
+                    let preview_due = !has_main_out || last_main_preview.elapsed() >= Duration::from_millis(33);
+                    if show_main && preview_due {
                         let preview_buf = if (out_w, out_h) == (pw, ph) {
                             main_frame.bgra.clone()
                         } else {
@@ -499,6 +518,7 @@ fn run_loop(
                         };
                         if let Some(render_image) = to_render_image(pw, ph, preview_buf) {
                             *shared.preview_main.lock() = Some((render_image, Instant::now()));
+                            last_main_preview = Instant::now();
                             produced = true;
                         }
                     }
@@ -538,6 +558,7 @@ fn run_loop(
 
             if vert_dirty {
                 let collect_meta = !(show_main || has_main_out);
+                let recycled = buf_pool.pop().unwrap_or_default();
                 let mut vert_buf = compose_canvas(
                     Canvas::Vertical,
                     vout_w,
@@ -554,6 +575,7 @@ fn run_loop(
                     twitch_alert.as_ref(),
                     collect_meta.then_some(&mut health),
                     collect_meta.then_some(&mut native_sizes),
+                    recycled,
                 );
                 if collect_meta {
                     updated_meta = true;
@@ -568,19 +590,31 @@ fn run_loop(
 
                 last_vert_sig = Some(vert_sig);
                 if !has_vert_out && !keep_last_for_transition && show_vertical && (vout_w, vout_h) == (vpw, vph) {
-                    last_vert = None;
+                    if let Some(prev) = last_vert.take()
+                        && let Ok(frame) = Arc::try_unwrap(prev)
+                        && buf_pool.len() < 3
+                    {
+                        buf_pool.push(frame.bgra);
+                    }
                     if let Some(render_image) = to_render_image(vpw, vph, vert_buf) {
                         *shared.preview_vertical.lock() = Some((render_image, Instant::now()));
+                        last_vert_preview = Instant::now();
                         produced = true;
                     }
                 } else {
                     let vert_frame = Arc::new(SourceFrame { width: vout_w, height: vout_h, bgra: vert_buf });
-                    last_vert = Some(vert_frame.clone());
+                    if let Some(prev) = last_vert.replace(vert_frame.clone())
+                        && let Ok(frame) = Arc::try_unwrap(prev)
+                        && buf_pool.len() < 3
+                    {
+                        buf_pool.push(frame.bgra);
+                    }
 
                     if has_vert_out && let Some(tx) = encoder_tx.lock().vertical.as_ref() {
                         let _ = tx.try_send(vert_frame.clone());
                     }
-                    if show_vertical {
+                    let preview_due = !has_vert_out || last_vert_preview.elapsed() >= Duration::from_millis(33);
+                    if show_vertical && preview_due {
                         let preview_buf = if (vout_w, vout_h) == (vpw, vph) {
                             vert_frame.bgra.clone()
                         } else {
@@ -588,6 +622,7 @@ fn run_loop(
                         };
                         if let Some(render_image) = to_render_image(vpw, vph, preview_buf) {
                             *shared.preview_vertical.lock() = Some((render_image, Instant::now()));
+                            last_vert_preview = Instant::now();
                             produced = true;
                         }
                     }
@@ -758,8 +793,12 @@ fn compose_canvas(
     twitch_alert: Option<&TwitchAlert>,
     mut health: Option<&mut Vec<(u64, FrameHealth)>>,
     mut native_sizes: Option<&mut HashMap<u64, (f32, f32)>>,
+    mut canvas: Vec<u8>,
 ) -> Vec<u8> {
-    let mut canvas = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    let need = (out_w as usize) * (out_h as usize) * 4;
+    if canvas.len() != need {
+        canvas.resize(need, 0);
+    }
     let scale_x = out_w as f32 / canvas_w;
     let scale_y = out_h as f32 / canvas_h;
 
@@ -804,6 +843,9 @@ fn compose_canvas(
         });
     if !first_covers_full {
         for px in canvas.chunks_exact_mut(4) {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
             px[3] = 255;
         }
     }
@@ -1127,6 +1169,31 @@ fn blit_bgra(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_panel_keeps_its_border_and_exposes_the_canvas_at_corners() {
+        use crate::config::{BackgroundMode, BackgroundStyle, Mask, Source};
+
+        let mut panel = Source::new("Panel", SourceKind::Color { rgb: 0x201D20 }, (64, 64));
+        panel.background = Some(BackgroundStyle { mode: BackgroundMode::Solid, ..BackgroundStyle::default() });
+        panel.effects = Effects { mask: Mask::Rounded, radius: 14., border_width: 2., border_rgb: 0x92745D, ..Effects::default() };
+        let mut scene = Scene::new("Test");
+        scene.sources.push(panel);
+        let mut sources = SourceManager::new();
+        sources.sync(std::slice::from_ref(&scene), &scene, false);
+
+        let canvas = compose_canvas(
+            Canvas::Main, 64, 64, 64., 64., &scene, &sources, &mut OverlayRenderer::new(),
+            &mut SimdScaler::new(), &mut MaskCache::new(), &[], None, None, None, None, Vec::new(),
+        );
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * 64 + x) * 4;
+            &canvas[offset..offset + 4]
+        };
+        assert_eq!(pixel(0, 0), [0, 0, 0, 255]);
+        assert_eq!(pixel(32, 0), [0x5D, 0x74, 0x92, 255]);
+        assert_eq!(pixel(32, 32), [0x20, 0x1D, 0x20, 255]);
+    }
 
     #[test]
     fn blit_composes_opaque_and_semi_transparent_layers() {

@@ -3,15 +3,15 @@
 use super::main_view::{Devices, MainView};
 use super::{AppIcon, palette, parse_hex_color};
 use crate::config::{
-    BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
+    BROWSER_FPS, BackgroundMode, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
     CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, SourceKind,
-    TwitchAlertStyle, now_ms,
+    Source, TextAlignment, TextAppearance, TwitchAlertStyle, now_ms,
 };
 use crate::engine::devices::{self, DeviceInfo, DisplayInfo};
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -36,6 +36,8 @@ pub enum NewSource {
     Video,
     Text,
     Color,
+    Background,
+    Panel,
     Countdown,
     ChatFeed,
     Chat,
@@ -63,6 +65,10 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             let id = m.add_source("Color".into(), SourceKind::Color { rgb: 0xD4AF37 }, cx);
             edit_source(m, id, window, cx);
         }
+        NewSource::Background | NewSource::Panel => {
+            let id = m.add_background(kind == NewSource::Panel, cx);
+            edit_source(m, id, window, cx);
+        }
         NewSource::Countdown => {
             let id = m.add_source(tr("Cuenta atrás", "Countdown").into(), SourceKind::Countdown(Countdown::default()), cx);
             // La caja pasa de la estimación al tamaño real del texto, centrada.
@@ -87,8 +93,8 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             if crate::engine::browser::find_browser_binary().is_none() {
                 window.push_notification(
                     Notification::warning(tr(
-                        "Instala Chromium, Chrome o Brave (o define MIDULIVE_BROWSER_BIN) para usar fuentes de navegador en Linux.",
-                        "Install Chromium, Chrome or Brave (or set MIDULIVE_BROWSER_BIN) to use browser sources on Linux.",
+                        "Instala Chromium, Chrome o Brave (o define JHONLIVE_BROWSER_BIN) para usar fuentes de navegador en Linux.",
+                        "Install Chromium, Chrome or Brave (or set JHONLIVE_BROWSER_BIN) to use browser sources on Linux.",
                     )),
                     cx,
                 );
@@ -401,9 +407,11 @@ struct SourceEditor {
     main: WeakEntity<MainView>,
     source_id: u64,
     name: Entity<InputState>,
-    text: Option<Entity<InputState>>,
+    text: Option<Entity<TextareaState>>,
     font_size: Option<Entity<InputState>>,
     color: Option<Entity<InputState>>,
+    background: Option<BackgroundFields>,
+    tracking: Option<Entity<InputState>>,
     path: Option<Entity<InputState>>,
     rect: [Entity<InputState>; 4],
     /// Izquierda, arriba, derecha, abajo (píxeles de la imagen original).
@@ -422,6 +430,16 @@ struct SourceEditor {
     /// Repinta el editor mientras está abierto para que el tiempo restante avance.
     _ticker: Option<Task<()>>,
     _subs: Vec<Subscription>,
+}
+
+struct BackgroundFields {
+    edge: Entity<InputState>,
+    middle: Entity<InputState>,
+    colors: [Option<u32>; 3],
+    angle: Entity<InputState>,
+    x: Entity<InputState>,
+    y: Entity<InputState>,
+    radius: Entity<InputState>,
 }
 
 /// Campos de la fuente de navegador. Se aplican al pulsar Intro o salir del
@@ -575,7 +593,10 @@ impl SourceEditor {
         // Va cacheado (ver `measured`): se rehace al cambiar la app y una vez por
         // segundo, por el tamaño nativo de la fuente que informa el motor.
         if let Some(main) = main.upgrade() {
-            subs.push(cx.observe(&main, |_, _, cx| cx.notify()));
+            subs.push(cx.observe_in(&main, window, |this: &mut Self, main, window, cx| {
+                this.sync_background_colors(&main, window, cx);
+                cx.notify();
+            }));
         }
         subs.push(cx.observe(&m.ticker, |_, _, cx| cx.notify()));
         let mut bg_opacity = match &source.kind {
@@ -601,7 +622,25 @@ impl SourceEditor {
             state
         };
         let name = field(source.name.clone(), tr("Nombre", "Name"), cx);
-        let (mut text, mut font_size, mut color, mut path) = (None, None, None, None);
+        let background = match (&source.kind, source.background) {
+            (SourceKind::Color { rgb }, Some(style)) if cfg!(target_os = "linux") => Some(BackgroundFields {
+            edge: field(format!("#{:06X}", style.edge_rgb), "#RRGGBB", cx),
+            middle: field(
+                style.middle_rgb.map(|rgb| format!("#{rgb:06X}")).unwrap_or_default(),
+                tr("Opcional · #RRGGBB", "Optional · #RRGGBB"),
+                cx,
+            ),
+            colors: [Some(*rgb), style.middle_rgb, Some(style.edge_rgb)],
+            angle: field(style.angle.to_string(), "0–359", cx),
+            x: field(style.center_x.to_string(), "0–100", cx),
+            y: field(style.center_y.to_string(), "0–100", cx),
+            radius: field(style.radius.to_string(), "1–100", cx),
+            }),
+            _ => None,
+        };
+        let tracking = (cfg!(target_os = "linux") && matches!(source.kind, SourceKind::Text { .. }))
+            .then(|| field(source.text_appearance.tracking.to_string(), "−10…30", cx));
+        let (mut font_size, mut color, mut path) = (None, None, None);
         let (mut countdown, mut chat, mut alerts) = (None, None, None);
         let effects = source.kind.supports_effects().then(|| {
             let fx = &source.effects;
@@ -612,8 +651,7 @@ impl SourceEditor {
             }
         });
         match &source.kind {
-            SourceKind::Text { text: t, size, rgb } => {
-                text = Some(field(t.clone(), tr("Texto", "Text"), cx));
+            SourceKind::Text { size, rgb, .. } => {
                 font_size = Some(field(format!("{size:.0}"), tr("Tamaño", "Size"), cx));
                 color = Some(field(format!("#{rgb:06X}"), "#RRGGBB", cx));
             }
@@ -677,6 +715,18 @@ impl SourceEditor {
                 field(format!("{:.0}", c.bottom), tr("Abajo", "Bottom"), cx),
             ]
         });
+        let text = match &source.kind {
+            SourceKind::Text { text, .. } => {
+                let state = cx.new(|cx| TextareaState::new(window, cx).rows(3).default_value(text.clone()));
+                subs.push(cx.subscribe_in(&state, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.apply(window, cx);
+                    }
+                }));
+                Some(state)
+            }
+            _ => None,
+        };
         let browser = match &source.kind {
             SourceKind::Browser(b) => {
                 let mut page_field = |value: String, placeholder: &'static str, cx: &mut Context<Self>| {
@@ -739,6 +789,8 @@ impl SourceEditor {
             text,
             font_size,
             color,
+            background,
+            tracking,
             path,
             rect,
             crop,
@@ -764,9 +816,23 @@ impl SourceEditor {
             read(state, cx).trim().replace(',', ".").parse::<f32>().ok().filter(|v| v.is_finite())
         };
         let name = read(&self.name, cx);
-        let text = self.text.as_ref().map(|s| read(s, cx));
+        let text = self.text.as_ref().map(|s| s.read(cx).value().to_string());
         let font_size = self.font_size.as_ref().and_then(|s| number(s, cx));
         let color = self.color.as_ref().and_then(|s| parse_hex_color(&read(s, cx)));
+        let tracking = self.tracking.as_ref().and_then(|s| read(s, cx).trim().parse::<i8>().ok()).filter(|v| (-10..=30).contains(v));
+        let background = self.background.as_ref().map(|fields| {
+            let percent = |state| read(state, cx).trim().parse::<u8>().ok().filter(|v| *v <= 100);
+            let middle = read(&fields.middle, cx);
+            let middle = if middle.trim().is_empty() { Some(None) } else { parse_hex_color(&middle).map(Some) };
+            (
+                parse_hex_color(&read(&fields.edge, cx)),
+                middle,
+                read(&fields.angle, cx).trim().parse::<u16>().ok().filter(|v| *v < 360),
+                percent(&fields.x),
+                percent(&fields.y),
+                percent(&fields.radius).filter(|v| *v > 0),
+            )
+        });
         let path = self.path.as_ref().map(|s| read(s, cx));
         let rect: Vec<Option<f32>> = self.rect.iter().map(|s| number(s, cx)).collect();
         let crop: Option<Vec<Option<f32>>> = self.crop.as_ref().map(|fields| {
@@ -800,6 +866,9 @@ impl SourceEditor {
                     }
                     match &mut source.kind {
                         SourceKind::Text { text: t, size, rgb } => {
+                            if let Some(value) = tracking {
+                                source.text_appearance.tracking = value;
+                            }
                             if let Some(text) = text {
                                 *t = text;
                             }
@@ -813,6 +882,16 @@ impl SourceEditor {
                         SourceKind::Color { rgb } => {
                             if let Some(c) = color {
                                 *rgb = c;
+                            }
+                            if let (Some(style), Some((edge, middle, angle, x, y, radius))) = (&mut source.background, background) {
+                                style.edge_rgb = edge.unwrap_or(style.edge_rgb);
+                                if let Some(middle) = middle {
+                                    style.middle_rgb = middle;
+                                }
+                                style.angle = angle.unwrap_or(style.angle);
+                                style.center_x = x.unwrap_or(style.center_x);
+                                style.center_y = y.unwrap_or(style.center_y);
+                                style.radius = radius.unwrap_or(style.radius);
                             }
                         }
                         SourceKind::Image { path: p } | SourceKind::Video { path: p, .. } => {
@@ -1296,7 +1375,9 @@ impl SourceEditor {
                     .child(div().flex_1().child(color_input(&fields.border_color, app))),
                 app,
             ),
-            row(
+        ];
+        if !matches!(kind, SourceKind::Color { .. }) {
+            rows.push(row(
                 tr("Sombra", "Shadow"),
                 Switch::new("fx-shadow").small().label(tr("Sombra suave debajo", "Soft shadow underneath")).checked(fx.shadow).on_change(cx.listener(
                     |this, on: &bool, _, cx| {
@@ -1305,8 +1386,8 @@ impl SourceEditor {
                     },
                 )),
                 app,
-            ),
-        ];
+            ));
+        }
         if kind.supports_background_removal() {
             rows.push(row(
                 tr("Fondo", "Background"),
@@ -1793,7 +1874,13 @@ fn picker<T: Copy + PartialEq + 'static>(
 
 /// Muestra del color + campo hexadecimal (avisa si no es válido).
 fn color_input(state: &Entity<InputState>, cx: &App) -> Div {
-    let valid = parse_hex_color(&state.read(cx).value());
+    color_input_with_optional(state, false, cx)
+}
+
+fn color_input_with_optional(state: &Entity<InputState>, optional: bool, cx: &App) -> Div {
+    let value = state.read(cx).value();
+    let valid = parse_hex_color(&value);
+    let empty = value.trim().is_empty();
     let swatch: Option<Hsla> = valid.map(|v| rgb(v).into());
     let theme = cx.theme();
     h_flex()
@@ -1808,7 +1895,9 @@ fn color_input(state: &Entity<InputState>, cx: &App) -> Div {
                 .when_some(swatch, |el, c| el.bg(c)),
         )
         .child(Input::new(state))
-        .when(valid.is_none(), |el| el.child(div().text_xs().text_color(palette::warn()).child(tr("Usa #RRGGBB", "Use #RRGGBB"))))
+        .when(valid.is_none() && !(optional && empty), |el| {
+            el.child(div().text_xs().text_color(palette::warn()).child(tr("Usa #RRGGBB", "Use #RRGGBB")))
+        })
 }
 
 fn color_row(label: &'static str, state: &Entity<InputState>, cx: &App) -> Div {
@@ -1820,6 +1909,212 @@ fn row(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
         .gap_3()
         .child(div().w(px(96.)).flex_none().text_sm().text_color(cx.theme().muted_foreground).child(label))
         .child(div().flex_1().min_w_0().child(control))
+}
+
+impl SourceEditor {
+    fn sync_background_colors(&mut self, main: &Entity<MainView>, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(base), Some(fields)) = (&self.color, &mut self.background) else { return };
+        let Some(source) = main.read(cx).config.active_scene().sources.iter().find(|source| source.id == self.source_id) else { return };
+        let (SourceKind::Color { rgb }, Some(style)) = (&source.kind, source.background) else { return };
+        let colors = [Some(*rgb), style.middle_rgb, Some(style.edge_rgb)];
+        for ((field, previous), color) in [base, &fields.middle, &fields.edge].into_iter().zip(fields.colors).zip(colors) {
+            if previous == color {
+                continue;
+            }
+            let value = field.read(cx).value();
+            if color.map_or(value.trim().is_empty(), |rgb| parse_hex_color(&value) == Some(rgb)) {
+                continue;
+            }
+            let value = color.map(|rgb| format!("#{rgb:06X}")).unwrap_or_default();
+            field.update(cx, |field, cx| field.set_value(value, window, cx));
+        }
+        fields.colors = colors;
+    }
+
+    fn random_background_palette(&mut self, cx: &mut Context<Self>) {
+        // Cada combinación tiene una luz, un tono de transición y una base oscura.
+        const PALETTES: [[u32; 3]; 8] = [
+            [0xAA6C44, 0x51392F, 0x1A1516], // Cobre y cacao
+            [0x657B55, 0x354639, 0x151E1B], // Oliva y bosque
+            [0x426F81, 0x253C4B, 0x121C24], // Petróleo y pizarra
+            [0x955B70, 0x503244, 0x211925], // Malva y ciruela
+            [0xA8755D, 0x61443A, 0x261F1D], // Terracota y nogal
+            [0x68858D, 0x394B56, 0x1D262F], // Bruma y acero
+            [0x786294, 0x473856, 0x231C2C], // Amatista y tinta
+            [0x896C43, 0x4C4631, 0x211F18], // Latón y musgo
+        ];
+        let mut entropy = [0u8; 2];
+        let _ = getrandom::fill(&mut entropy);
+        let choice = usize::from(u16::from_ne_bytes(entropy));
+        self.main.update(cx, |m, cx| {
+            let Some(source) = m.source_mut(self.source_id) else { return };
+            let (SourceKind::Color { rgb }, Some(style)) = (&mut source.kind, &mut source.background) else { return };
+            let gradient = style.mode != BackgroundMode::Solid;
+            let primary = if gradient { 0 } else { 2 };
+            let current = PALETTES.iter().position(|colors| colors[primary] == *rgb);
+            let mut index = choice % (PALETTES.len() - usize::from(current.is_some()));
+            if current.is_some_and(|current| index >= current) {
+                index += 1;
+            }
+            let [_, middle, edge] = PALETTES[index];
+            *rgb = PALETTES[index][primary];
+            if gradient {
+                style.middle_rgb = Some(middle);
+                style.edge_rgb = edge;
+            }
+            m.scene_changed_with_merge(false, cx);
+        }).ok();
+    }
+
+    fn apply_background_preset(&mut self, colors: [u32; 3], mode: BackgroundMode, cx: &mut Context<Self>) {
+        self.main
+            .update(cx, |m, cx| {
+                let Some(source) = m.source_mut(self.source_id) else { return };
+                let (SourceKind::Color { rgb }, Some(style)) = (&mut source.kind, &mut source.background) else {
+                    return;
+                };
+                style.mode = mode;
+                *rgb = colors[0];
+                style.middle_rgb = Some(colors[1]);
+                style.edge_rgb = colors[2];
+                m.scene_changed_with_merge(false, cx);
+            })
+            .ok();
+    }
+
+    fn style_picker<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        options: Vec<(&'static str, T)>,
+        current: T,
+        set: fn(&mut Source, T),
+    ) -> AnyElement {
+        let main = self.main.clone();
+        let source_id = self.source_id;
+        picker(id, options, current, move |value, _, cx| {
+            main.update(cx, |m, cx| {
+                if m.edit_source(source_id, |source| set(source, value)).is_some() {
+                    m.scene_changed(cx);
+                }
+            })
+            .ok();
+        })
+    }
+
+    fn style_rows(&self, source: &Source, cx: &Context<Self>) -> Vec<Div> {
+        if let (Some(fields), Some(style)) = (&self.background, source.background) {
+            let modes = vec![
+                (tr("Sólido", "Solid"), BackgroundMode::Solid),
+                (tr("Lineal", "Linear"), BackgroundMode::Linear),
+                ("Radial", BackgroundMode::Radial),
+            ];
+            let mode = self.style_picker("background-mode", modes, style.mode, |source, value| {
+                if let Some(style) = &mut source.background {
+                    style.mode = value;
+                }
+            });
+            let random = Button::new("background-random-palette")
+                .small()
+                .outline()
+                .label(tr("Paleta aleatoria", "Random palette"))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.random_background_palette(cx)));
+            const PREMIUM_PRESETS: [(&str, &str, [u32; 3], BackgroundMode); 6] = [
+                ("Dorado", "Gold", [0x8F6F28, 0x3A2E16, 0x0E0D0C], BackgroundMode::Radial),
+                ("Cobalto", "Cobalt", [0x3559A8, 0x1A284C, 0x090D18], BackgroundMode::Radial),
+                ("Esmeralda", "Emerald", [0x247A5E, 0x133A2E, 0x081310], BackgroundMode::Radial),
+                ("Carmesí", "Crimson", [0x992D46, 0x451725, 0x120A0E], BackgroundMode::Radial),
+                ("Pizarra", "Slate", [0x39404F, 0x1F232C, 0x0D0F14], BackgroundMode::Linear),
+                ("Ámbar", "Amber", [0xA45B32, 0x4C2B1D, 0x15100E], BackgroundMode::Linear),
+            ];
+            let presets = h_flex().gap_1p5().flex_wrap().children(
+                PREMIUM_PRESETS.into_iter().enumerate().map(|(ix, (es, en, colors, mode))| {
+                    Button::new(("bg-preset", ix))
+                        .xsmall()
+                        .outline()
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(div().size(px(10.)).rounded_full().bg(rgb(colors[0])))
+                                .child(tr(es, en)),
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.apply_background_preset(colors, mode, cx);
+                        }))
+                }),
+            );
+            let mut rows = vec![
+                row(tr("Tipo de fondo", "Background type"), mode, cx),
+                row(tr("Presets premium", "Premium presets"), presets, cx),
+                row(
+                    tr("Colores", "Colors"),
+                    h_flex().child(div().debug_selector(|| "background-random-palette".into()).child(random)),
+                    cx,
+                ),
+            ];
+            if let Some(color) = &self.color {
+                rows.push(color_row(tr("Color base", "Base color"), color, cx));
+            }
+            if style.mode != BackgroundMode::Solid {
+                rows.push(row(tr("Intermedio", "Middle"), color_input_with_optional(&fields.middle, true, cx), cx));
+                rows.push(color_row(tr("Color final", "End color"), &fields.edge, cx));
+            }
+            if style.mode == BackgroundMode::Linear {
+                rows.push(row(tr("Ángulo (°)", "Angle (°)"), Input::new(&fields.angle), cx));
+            }
+            if style.mode == BackgroundMode::Radial {
+                rows.push(row(tr("Centro X (%)", "Center X (%)"), Input::new(&fields.x), cx));
+                rows.push(row(tr("Centro Y (%)", "Center Y (%)"), Input::new(&fields.y), cx));
+                rows.push(row(tr("Radio (%)", "Radius (%)"), Input::new(&fields.radius), cx));
+            }
+            return rows;
+        }
+        let Some(tracking) = &self.tracking else { return Vec::new() };
+        let style = source.text_appearance;
+        let presets = vec![
+            (tr("Título", "Title"), TextAppearance { font: CountdownFont::Serif, weight: CountdownWeight::Bold, ..TextAppearance::default() }),
+            (tr("Subtítulo", "Subtitle"), TextAppearance::default()),
+            (tr("Etiqueta", "Label"), TextAppearance {
+                font: CountdownFont::Mono, weight: CountdownWeight::Semibold, tracking: 8, shadow: false, ..TextAppearance::default()
+            }),
+        ];
+        let main = self.main.clone();
+        let source_id = source.id;
+        let tracking_input = tracking.clone();
+        let preset = picker("text-preset", presets, style, move |value, window, cx| {
+            main.update(cx, |m, cx| {
+                if m.edit_source(source_id, |source| source.text_appearance = value).is_some() {
+                    m.scene_changed(cx);
+                }
+            })
+            .ok();
+            tracking_input.update(cx, |input, cx| input.set_value(value.tracking.to_string(), window, cx));
+        });
+        let families = [CountdownFont::System, CountdownFont::Serif, CountdownFont::Mono].map(|v| (v.label(), v));
+        let weights = CountdownWeight::ALL.map(|v| (v.label(), v));
+        let alignments = vec![
+            (tr("Según idioma", "By language"), TextAlignment::Natural),
+            (tr("Centrada", "Center"), TextAlignment::Center),
+            (tr("Derecha", "Right"), TextAlignment::Right),
+        ];
+        vec![
+            row(tr("Estilo", "Style"), preset, cx),
+            row(
+                tr("Tipografía", "Typography"),
+                h_flex().gap_2()
+                    .child(self.style_picker("text-family", families.to_vec(), style.font, |source, value| source.text_appearance.font = value))
+                    .child(self.style_picker("text-weight", weights.to_vec(), style.weight, |source, value| source.text_appearance.weight = value)),
+                cx,
+            ),
+            row(tr("Alineación", "Alignment"), self.style_picker("text-alignment", alignments, style.alignment, |source, value| {
+                source.text_appearance.alignment = value;
+            }), cx),
+            row(tr("Espaciado (%)", "Spacing (%)"), Input::new(tracking), cx),
+            row(tr("Sombra", "Shadow"), self.style_picker("text-shadow", vec![(tr("Sí", "On"), true), ("No", false)], style.shadow, |source, value| {
+                source.text_appearance.shadow = value;
+            }), cx),
+        ]
+    }
 }
 
 impl Render for SourceEditor {
@@ -1866,6 +2161,7 @@ impl Render for SourceEditor {
             _ => Vec::new(),
         };
         let effect_rows = current.as_ref().map(|s| self.effect_rows(&s.kind, &s.effects, cx)).unwrap_or_default();
+        let style_rows = current.as_ref().map(|s| self.style_rows(s, cx)).unwrap_or_default();
         let device_row = match kind {
             Some(SourceKind::Camera { device_id }) => Some(self.camera_row(device_id, cx)),
             Some(SourceKind::Display { display_id, show_cursor, uuid }) => {
@@ -1881,11 +2177,12 @@ impl Render for SourceEditor {
             .children(countdown_rows)
             .children(chat_rows)
             .children(alert_rows)
-            .when_some(self.text.as_ref(), |el, text| el.child(row(tr("Texto", "Text"), Input::new(text), app)))
+            .when_some(self.text.as_ref(), |el, text| el.child(row(tr("Texto", "Text"), Textarea::new(text), app)))
             .when(!is_countdown, |el| {
                 el.when_some(self.font_size.as_ref(), |el, size| el.child(row(tr("Tamaño (px)", "Size (px)"), Input::new(size), app)))
-                    .when_some(self.color.as_ref(), |el, color| el.child(color_row("Color", color, app)))
+                    .when_some(self.color.as_ref().filter(|_| self.background.is_none()), |el, color| el.child(color_row("Color", color, app)))
             })
+            .children(style_rows)
             .when_some(self.path.as_ref(), |el, path| el.child(row(tr("Archivo", "File"), Input::new(path), app)))
             .children(browser_rows)
             .when_some(video, |el, (looping, muted)| {
